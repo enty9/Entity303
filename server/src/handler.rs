@@ -1,0 +1,319 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use crate::protocol::{
+    read_frame, write_frame, CommandKind, CommandResult, Frame, MessageHeader, ProtocolError,
+    PROTOCOL_VERSION,
+};
+use crate::registry::{ClientRegistry, CommandOutcome, PendingRequests};
+use crate::storage;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const OUTBOUND_QUEUE_CAPACITY: usize = 32;
+
+/// Summary returned after requesting and persisting a screenshot from a client.
+#[derive(Debug, Clone)]
+pub struct SavedScreenshot {
+    pub session_id: u64,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub backend: String,
+    pub size_bytes: usize,
+    pub elapsed: Duration,
+}
+
+/// Summary returned after pinging a client.
+#[derive(Debug, Clone)]
+pub struct PingReply {
+    pub session_id: u64,
+    pub rtt: Duration,
+    pub client_timestamp_ms: i64,
+}
+
+/// Core TLS 1.3 command server managing client connections and command execution.
+pub struct CommandServer {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    registry: Arc<ClientRegistry>,
+    screenshots_dir: PathBuf,
+}
+
+impl CommandServer {
+    pub async fn bind(
+        bind_addr: &str,
+        acceptor: TlsAcceptor,
+        screenshots_dir: PathBuf,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
+
+        Ok(Self {
+            listener,
+            acceptor,
+            registry: Arc::new(ClientRegistry::new()),
+            screenshots_dir,
+        })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.listener
+            .local_addr()
+            .context("failed to read bound socket address")
+    }
+
+    pub fn registry(&self) -> Arc<ClientRegistry> {
+        Arc::clone(&self.registry)
+    }
+
+    pub fn screenshots_dir(&self) -> &PathBuf {
+        &self.screenshots_dir
+    }
+
+    /// Run the TCP+TLS accept loop until `shutdown` signals `true`.
+    pub async fn run_accept_loop(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let addr = self.local_addr()?;
+        info!(%addr, "TLS 1.3 server listening for client connections");
+
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        info!("server accept loop shutting down");
+                        break;
+                    }
+                }
+                accept_res = self.listener.accept() => {
+                    match accept_res {
+                        Ok((stream, peer_addr)) => {
+                            let acceptor = self.acceptor.clone();
+                            let registry = Arc::clone(&self.registry);
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_connection(stream, peer_addr, acceptor, registry).await {
+                                    warn!(%peer_addr, error = %err, "client connection ended with error");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to accept incoming TCP connection");
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Request a `Ping` over the encrypted channel and measure round-trip time.
+pub async fn request_ping(
+    registry: &ClientRegistry,
+    session_id: u64,
+    timeout: Duration,
+) -> Result<PingReply> {
+    let started = Instant::now();
+    let outcome = registry
+        .send_command(session_id, CommandKind::Ping, timeout)
+        .await?;
+    let rtt = started.elapsed();
+
+    match outcome.result {
+        CommandResult::Pong { timestamp_ms } => Ok(PingReply {
+            session_id,
+            rtt,
+            client_timestamp_ms: timestamp_ms,
+        }),
+        CommandResult::Error { message } => Err(anyhow!("client #{session_id} error: {message}")),
+        other => Err(anyhow!(
+            "unexpected response to Ping from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Request a `Screenshot` over the encrypted channel and save the returned image to disk.
+pub async fn request_screenshot(
+    registry: &ClientRegistry,
+    screenshots_dir: &PathBuf,
+    session_id: u64,
+    display: Option<usize>,
+    timeout: Duration,
+) -> Result<SavedScreenshot> {
+    let client_info = registry
+        .get_info(session_id)
+        .await
+        .ok_or_else(|| anyhow!("client #{session_id} is not connected"))?;
+
+    let started = Instant::now();
+    let outcome = registry
+        .send_command(session_id, CommandKind::Screenshot { display }, timeout)
+        .await?;
+    let elapsed = started.elapsed();
+
+    match outcome.result {
+        CommandResult::Screenshot {
+            width,
+            height,
+            format,
+            backend,
+        } => {
+            let size_bytes = outcome.payload.len();
+            let path =
+                storage::save_screenshot(screenshots_dir, &client_info, &format, &outcome.payload)?;
+            Ok(SavedScreenshot {
+                session_id,
+                path,
+                width,
+                height,
+                format,
+                backend,
+                size_bytes,
+                elapsed,
+            })
+        }
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to capture screenshot: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to Screenshot from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Perform the TLS 1.3 handshake, register the client, and pump commands/responses over the single
+/// encrypted TCP stream.
+async fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    registry: Arc<ClientRegistry>,
+) -> Result<()> {
+    let _ = stream.set_nodelay(true);
+
+    let tls_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
+        .context("TLS 1.3 handshake failed")?;
+
+    let negotiated_version = tls_stream.get_ref().1.protocol_version();
+    debug!(%peer_addr, ?negotiated_version, "TLS handshake established");
+
+    let (mut reader, mut writer) = tokio::io::split(tls_stream);
+
+    // Expect `Hello` frame from the client immediately after TLS handshake.
+    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
+        .await
+        .map_err(|_| anyhow!("timed out waiting for client Hello frame"))?
+        .context("failed to read initial Hello frame")?;
+
+    let (client_id, hostname, os, arch) = match hello.header {
+        MessageHeader::Hello {
+            protocol_version,
+            client_id,
+            hostname,
+            os,
+            arch,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                return Err(anyhow!(
+                    "unsupported protocol version {protocol_version} (server expects {PROTOCOL_VERSION})"
+                ));
+            }
+            (client_id, hostname, os, arch)
+        }
+        other => {
+            return Err(anyhow!(
+                "expected Hello frame as first message, got {other:?}"
+            ));
+        }
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Frame>(OUTBOUND_QUEUE_CAPACITY);
+    let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
+
+    let info = registry
+        .register(
+            client_id,
+            hostname,
+            os,
+            arch,
+            peer_addr,
+            cmd_tx,
+            Arc::clone(&pending),
+        )
+        .await;
+
+    let session_id = info.session_id;
+
+    let welcome = Frame::new(MessageHeader::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        session_id,
+    });
+    if let Err(err) = write_frame(&mut writer, &welcome).await {
+        registry.unregister(session_id).await;
+        return Err(err).context("failed to send Welcome frame");
+    }
+
+    info!(
+        session_id,
+        client_id = %info.client_id,
+        hostname = %info.hostname,
+        platform = %format!("{}/{}", info.os, info.arch),
+        %peer_addr,
+        "client connected over TLS 1.3"
+    );
+
+    // Writer task forwards queued server commands onto the TLS stream.
+    let writer_handle = tokio::spawn(async move {
+        while let Some(frame) = cmd_rx.recv().await {
+            if let Err(err) = write_frame(&mut writer, &frame).await {
+                return Err(err);
+            }
+        }
+        Ok(())
+    });
+
+    // Reader loop receives command responses from the client on the same TLS stream.
+    let read_result: Result<(), ProtocolError> = loop {
+        match read_frame(&mut reader).await {
+            Ok(frame) => match frame.header {
+                MessageHeader::Response { request_id, result } => {
+                    if let Some(tx) = pending.lock().await.remove(&request_id) {
+                        let _ = tx.send(CommandOutcome {
+                            result,
+                            payload: frame.payload,
+                        });
+                    } else {
+                        warn!(
+                            session_id,
+                            request_id, "received response for unknown or expired request"
+                        );
+                    }
+                }
+                other => {
+                    warn!(session_id, header = ?other, "ignoring unexpected client frame");
+                }
+            },
+            Err(ProtocolError::ConnectionClosed) => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
+
+    writer_handle.abort();
+    registry.unregister(session_id).await;
+    info!(session_id, hostname = %info.hostname, %peer_addr, "client disconnected");
+
+    read_result.context("error reading frames from client")
+}
