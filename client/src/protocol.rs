@@ -1,0 +1,229 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// 4-byte magic prefix marking the start of every framed message on the wire.
+pub const FRAME_MAGIC: [u8; 4] = *b"E303";
+
+/// Current wire protocol version.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Maximum serialized JSON header size (64 KiB).
+pub const MAX_HEADER_SIZE: u32 = 64 * 1024;
+
+/// Maximum raw binary payload size (64 MiB), sufficient for high-res lossless PNG screenshots.
+pub const MAX_PAYLOAD_SIZE: u32 = 64 * 1024 * 1024;
+
+/// Wire-level protocol errors.
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("connection closed cleanly by peer")]
+    ConnectionClosed,
+
+    #[error("invalid frame magic bytes: {0:?}")]
+    InvalidMagic([u8; 4]),
+
+    #[error("frame header size {0} exceeds maximum {MAX_HEADER_SIZE}")]
+    HeaderTooLarge(u32),
+
+    #[error("frame payload size {0} exceeds maximum {MAX_PAYLOAD_SIZE}")]
+    PayloadTooLarge(u32),
+
+    #[error("header serialization/deserialization failed: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("I/O error on transport stream: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Complete framed message transferred over the TLS 1.3 TCP stream.
+///
+/// Binary layout:
+/// ```text
+/// [0..4]   magic       = b"E303"
+/// [4..8]   header_len  = u32 big-endian
+/// [8..12]  payload_len = u32 big-endian
+/// [12..]   header      = UTF-8 JSON (`MessageHeader`)
+/// [..]     payload     = raw binary bytes (e.g., PNG screenshot)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub header: MessageHeader,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(header: MessageHeader) -> Self {
+        Self {
+            header,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn with_payload(header: MessageHeader, payload: Vec<u8>) -> Self {
+        Self { header, payload }
+    }
+}
+
+/// Control & metadata header serialized as JSON inside every frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageHeader {
+    /// Sent by client immediately after TLS handshake to register itself.
+    Hello {
+        protocol_version: u8,
+        client_id: String,
+        hostname: String,
+        os: String,
+        arch: String,
+    },
+    /// Sent by server in reply to `Hello`, confirming registration.
+    Welcome {
+        protocol_version: u8,
+        server_version: String,
+        session_id: u64,
+    },
+    /// Sent by server to instruct the client to execute a command.
+    Command {
+        request_id: u64,
+        command: CommandKind,
+    },
+    /// Sent by client back to server with command execution outcome.
+    /// Binary data (e.g., PNG screenshot) is placed in `Frame::payload`.
+    Response {
+        request_id: u64,
+        result: CommandResult,
+    },
+}
+
+/// Extensible set of commands the server can dispatch to connected clients.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CommandKind {
+    /// Connectivity & latency check.
+    Ping,
+    /// Capture a screenshot of the PC display and return PNG bytes in the frame payload.
+    Screenshot {
+        #[serde(default)]
+        display: Option<usize>,
+    },
+}
+
+/// Structured command execution result carried inside `MessageHeader::Response`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CommandResult {
+    /// Reply to `CommandKind::Ping`.
+    Pong { timestamp_ms: i64 },
+    /// Reply to `CommandKind::Screenshot`; raw image bytes are in `Frame::payload`.
+    Screenshot {
+        width: u32,
+        height: u32,
+        format: String,
+        backend: String,
+    },
+    /// Error returned if command execution fails on the client.
+    Error { message: String },
+}
+
+/// Serialize and write a single `Frame` onto an async stream, flushing immediately.
+pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let header_bytes = serde_json::to_vec(&frame.header)?;
+    let header_len = u32::try_from(header_bytes.len())
+        .map_err(|_| ProtocolError::HeaderTooLarge(u32::MAX))?;
+    if header_len > MAX_HEADER_SIZE {
+        return Err(ProtocolError::HeaderTooLarge(header_len));
+    }
+
+    let payload_len = u32::try_from(frame.payload.len())
+        .map_err(|_| ProtocolError::PayloadTooLarge(u32::MAX))?;
+    if payload_len > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::PayloadTooLarge(payload_len));
+    }
+
+    let mut prefix = [0u8; 12];
+    prefix[0..4].copy_from_slice(&FRAME_MAGIC);
+    prefix[4..8].copy_from_slice(&header_len.to_be_bytes());
+    prefix[8..12].copy_from_slice(&payload_len.to_be_bytes());
+
+    writer.write_all(&prefix).await?;
+    writer.write_all(&header_bytes).await?;
+    if !frame.payload.is_empty() {
+        writer.write_all(&frame.payload).await?;
+    }
+    writer.flush().await?;
+
+    Ok(())
+}
+
+/// Read and deserialize a single `Frame` from an async stream.
+pub async fn read_frame<R>(reader: &mut R) -> Result<Frame, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut prefix = [0u8; 12];
+    let first = reader.read(&mut prefix[..1]).await?;
+    if first == 0 {
+        return Err(ProtocolError::ConnectionClosed);
+    }
+    reader.read_exact(&mut prefix[1..]).await?;
+
+    let magic: [u8; 4] = prefix[0..4].try_into().expect("4-byte slice");
+    if magic != FRAME_MAGIC {
+        return Err(ProtocolError::InvalidMagic(magic));
+    }
+
+    let header_len = u32::from_be_bytes(prefix[4..8].try_into().expect("4-byte slice"));
+    let payload_len = u32::from_be_bytes(prefix[8..12].try_into().expect("4-byte slice"));
+
+    if header_len > MAX_HEADER_SIZE {
+        return Err(ProtocolError::HeaderTooLarge(header_len));
+    }
+    if payload_len > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::PayloadTooLarge(payload_len));
+    }
+
+    let mut header_bytes = vec![0u8; header_len as usize];
+    reader.read_exact(&mut header_bytes).await?;
+
+    let mut payload = vec![0u8; payload_len as usize];
+    if payload_len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+
+    let header: MessageHeader = serde_json::from_slice(&header_bytes)?;
+    Ok(Frame { header, payload })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrip_hello_and_welcome() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+
+        let hello = Frame::new(MessageHeader::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_id: "pc-01".to_string(),
+            hostname: "workstation".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+        });
+        write_frame(&mut tx, &hello).await.unwrap();
+        let decoded = read_frame(&mut rx).await.unwrap();
+        assert_eq!(decoded, hello);
+
+        let welcome = Frame::new(MessageHeader::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: "0.1.0".to_string(),
+            session_id: 1,
+        });
+        write_frame(&mut tx, &welcome).await.unwrap();
+        let decoded_welcome = read_frame(&mut rx).await.unwrap();
+        assert_eq!(decoded_welcome, welcome);
+    }
+}

@@ -1,0 +1,6 @@
+/target
+/certs
+/screenshots
+**/*.rs.bk
+*.pdb
+.DS_Store
