@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use crate::protocol::{
     read_frame, write_frame, CommandKind, CommandResult, Frame, MessageHeader, ProtocolError,
     PROTOCOL_VERSION,
 };
-use crate::registry::{ClientRegistry, CommandOutcome, PendingRequests};
+use crate::registry::{ClientMetadata, ClientRegistry, CommandOutcome, PendingRequests};
 use crate::storage;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -77,7 +77,7 @@ impl CommandServer {
         Arc::clone(&self.registry)
     }
 
-    pub fn screenshots_dir(&self) -> &PathBuf {
+    pub fn screenshots_dir(&self) -> &Path {
         &self.screenshots_dir
     }
 
@@ -145,7 +145,7 @@ pub async fn request_ping(
 /// Request a `Screenshot` over the encrypted channel and save the returned image to disk.
 pub async fn request_screenshot(
     registry: &ClientRegistry,
-    screenshots_dir: &PathBuf,
+    screenshots_dir: &Path,
     session_id: u64,
     display: Option<usize>,
     timeout: Duration,
@@ -244,11 +244,13 @@ async fn handle_connection(
 
     let info = registry
         .register(
-            client_id,
-            hostname,
-            os,
-            arch,
-            peer_addr,
+            ClientMetadata {
+                client_id,
+                hostname,
+                os,
+                arch,
+                peer_addr,
+            },
             cmd_tx,
             Arc::clone(&pending),
         )
@@ -278,11 +280,9 @@ async fn handle_connection(
     // Writer task forwards queued server commands onto the TLS stream.
     let writer_handle = tokio::spawn(async move {
         while let Some(frame) = cmd_rx.recv().await {
-            if let Err(err) = write_frame(&mut writer, &frame).await {
-                return Err(err);
-            }
+            write_frame(&mut writer, &frame).await?;
         }
-        Ok(())
+        Ok::<(), ProtocolError>(())
     });
 
     // Reader loop receives command responses from the client on the same TLS stream.

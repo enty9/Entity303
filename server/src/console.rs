@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,7 +69,7 @@ pub async fn run_console(
 async fn handle_console_command(
     input: &str,
     registry: &Arc<ClientRegistry>,
-    screenshots_dir: &PathBuf,
+    screenshots_dir: &Path,
     command_timeout: Duration,
 ) -> bool {
     let parts: Vec<&str> = input.split_whitespace().collect();
@@ -85,8 +85,8 @@ async fn handle_console_command(
                 println!("No clients currently connected.");
             } else {
                 println!(
-                    "{:<4} {:<20} {:<16} {:<16} {:<22} {}",
-                    "ID", "CLIENT_ID", "HOSTNAME", "PLATFORM", "PEER_ADDR", "CONNECTED_AT"
+                    "{:<4} {:<20} {:<16} {:<16} {:<22} CONNECTED_AT",
+                    "ID", "CLIENT_ID", "HOSTNAME", "PLATFORM", "PEER_ADDR"
                 );
                 for c in clients {
                     println!(
@@ -172,7 +172,7 @@ async fn handle_console_command(
             let mut handles = Vec::with_capacity(clients.len());
             for client in clients {
                 let reg = Arc::clone(registry);
-                let dir = screenshots_dir.clone();
+                let dir = screenshots_dir.to_path_buf();
                 handles.push(tokio::spawn(async move {
                     (
                         client.session_id,

@@ -10,6 +10,16 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::protocol::{CommandKind, CommandResult, Frame, MessageHeader};
 
+/// Identity metadata provided by a connecting client during registration.
+#[derive(Debug, Clone)]
+pub struct ClientMetadata {
+    pub client_id: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub peer_addr: SocketAddr,
+}
+
 /// Metadata describing an active client connected over TLS.
 #[derive(Debug, Clone)]
 pub struct ClientInfo {
@@ -59,22 +69,18 @@ impl ClientRegistry {
     /// Register a newly authenticated client and assign it a monotonically increasing session ID.
     pub async fn register(
         &self,
-        client_id: String,
-        hostname: String,
-        os: String,
-        arch: String,
-        peer_addr: SocketAddr,
+        meta: ClientMetadata,
         cmd_tx: mpsc::Sender<Frame>,
         pending: PendingRequests,
     ) -> ClientInfo {
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let info = ClientInfo {
             session_id,
-            client_id,
-            hostname,
-            os,
-            arch,
-            peer_addr,
+            client_id: meta.client_id,
+            hostname: meta.hostname,
+            os: meta.os,
+            arch: meta.arch,
+            peer_addr: meta.peer_addr,
             connected_at: Local::now(),
         };
 
