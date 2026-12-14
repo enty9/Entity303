@@ -225,7 +225,7 @@ async fn handle_console_command(
                 println!("Usage: stream <client_id> [fps=5] [max_width=640] [--no-view]");
                 return false;
             };
-            let no_view = parts.iter().any(|&p| p == "--no-view");
+            let no_view = parts.contains(&"--no-view");
             let numeric_args: Vec<&str> = parts
                 .iter()
                 .skip(2)
