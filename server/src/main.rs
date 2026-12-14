@@ -133,6 +133,7 @@ async fn run_server(args: RunArgs) -> Result<()> {
     let command_server =
         CommandServer::bind(&args.bind, acceptor, args.screenshots_dir.clone()).await?;
     let registry = command_server.registry();
+    let streams = command_server.streams();
     let local_addr = command_server.local_addr()?;
 
     info!(
@@ -148,6 +149,7 @@ async fn run_server(args: RunArgs) -> Result<()> {
 
     console::run_console(
         registry,
+        streams,
         args.screenshots_dir,
         Duration::from_secs(args.command_timeout),
         shutdown_tx,

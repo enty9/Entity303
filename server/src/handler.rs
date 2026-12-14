@@ -16,6 +16,7 @@ use crate::protocol::{
 };
 use crate::registry::{ClientMetadata, ClientRegistry, CommandOutcome, PendingRequests};
 use crate::storage;
+use crate::stream::{IncomingStreamFrame, StreamHub};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOUND_QUEUE_CAPACITY: usize = 32;
@@ -41,11 +42,29 @@ pub struct PingReply {
     pub client_timestamp_ms: i64,
 }
 
-/// Core TLS 1.3 command server managing client connections and command execution.
+/// Summary returned after starting a live screen stream on a client.
+#[derive(Debug, Clone)]
+pub struct StartedStream {
+    pub session_id: u64,
+    pub stream_id: u64,
+    pub fps: u8,
+    pub max_width: Option<u32>,
+}
+
+/// Summary returned after stopping a live screen stream on a client.
+#[derive(Debug, Clone)]
+pub struct StoppedStream {
+    pub session_id: u64,
+    pub stream_id: Option<u64>,
+    pub frames_sent: u64,
+}
+
+/// Core TLS 1.3 command server managing client connections, commands, and incoming screen streams.
 pub struct CommandServer {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     registry: Arc<ClientRegistry>,
+    streams: Arc<StreamHub>,
     screenshots_dir: PathBuf,
 }
 
@@ -63,6 +82,7 @@ impl CommandServer {
             listener,
             acceptor,
             registry: Arc::new(ClientRegistry::new()),
+            streams: Arc::new(StreamHub::new()),
             screenshots_dir,
         })
     }
@@ -75,6 +95,10 @@ impl CommandServer {
 
     pub fn registry(&self) -> Arc<ClientRegistry> {
         Arc::clone(&self.registry)
+    }
+
+    pub fn streams(&self) -> Arc<StreamHub> {
+        Arc::clone(&self.streams)
     }
 
     pub fn screenshots_dir(&self) -> &Path {
@@ -99,8 +123,9 @@ impl CommandServer {
                         Ok((stream, peer_addr)) => {
                             let acceptor = self.acceptor.clone();
                             let registry = Arc::clone(&self.registry);
+                            let streams = Arc::clone(&self.streams);
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, peer_addr, acceptor, registry).await {
+                                if let Err(err) = handle_connection(stream, peer_addr, acceptor, registry, streams).await {
                                     warn!(%peer_addr, error = %err, "client connection ended with error");
                                 }
                             });
@@ -191,13 +216,85 @@ pub async fn request_screenshot(
     }
 }
 
-/// Perform the TLS 1.3 handshake, register the client, and pump commands/responses over the single
-/// encrypted TCP stream.
+/// Instruct a client to start continuously streaming its screen over the encrypted channel.
+pub async fn request_start_stream(
+    registry: &ClientRegistry,
+    session_id: u64,
+    fps: u8,
+    max_width: Option<u32>,
+    quality: Option<u8>,
+    display: Option<usize>,
+    timeout: Duration,
+) -> Result<StartedStream> {
+    let outcome = registry
+        .send_command(
+            session_id,
+            CommandKind::StartStream {
+                fps,
+                max_width,
+                quality,
+                display,
+            },
+            timeout,
+        )
+        .await?;
+
+    match outcome.result {
+        CommandResult::StreamStarted {
+            stream_id,
+            fps,
+            max_width,
+        } => Ok(StartedStream {
+            session_id,
+            stream_id,
+            fps,
+            max_width,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to start stream: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to StartStream from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to stop its active screen stream.
+pub async fn request_stop_stream(
+    registry: &ClientRegistry,
+    session_id: u64,
+    timeout: Duration,
+) -> Result<StoppedStream> {
+    let outcome = registry
+        .send_command(session_id, CommandKind::StopStream, timeout)
+        .await?;
+
+    match outcome.result {
+        CommandResult::StreamStopped {
+            stream_id,
+            frames_sent,
+        } => Ok(StoppedStream {
+            session_id,
+            stream_id,
+            frames_sent,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to stop stream: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to StopStream from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Perform the TLS 1.3 handshake, register the client, and pump commands/responses/stream frames
+/// over the single encrypted TCP stream.
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     acceptor: TlsAcceptor,
     registry: Arc<ClientRegistry>,
+    streams: Arc<StreamHub>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
 
@@ -285,7 +382,7 @@ async fn handle_connection(
         Ok::<(), ProtocolError>(())
     });
 
-    // Reader loop receives command responses from the client on the same TLS stream.
+    // Reader loop receives command responses and live stream frames on the same TLS stream.
     let read_result: Result<(), ProtocolError> = loop {
         match read_frame(&mut reader).await {
             Ok(frame) => match frame.header {
@@ -302,6 +399,46 @@ async fn handle_connection(
                         );
                     }
                 }
+                MessageHeader::StreamFrame {
+                    stream_id,
+                    sequence,
+                    timestamp_ms,
+                    width,
+                    height,
+                    format,
+                    backend,
+                } => {
+                    streams
+                        .publish_frame(IncomingStreamFrame {
+                            session_id,
+                            stream_id,
+                            sequence,
+                            timestamp_ms,
+                            width,
+                            height,
+                            format,
+                            backend,
+                            payload: frame.payload,
+                            received_at: Instant::now(),
+                        })
+                        .await;
+                }
+                MessageHeader::StreamEnded {
+                    stream_id,
+                    frames_sent,
+                    reason,
+                } => {
+                    info!(
+                        session_id,
+                        stream_id,
+                        frames_sent,
+                        %reason,
+                        "client screen stream ended"
+                    );
+                    streams
+                        .mark_ended(session_id, stream_id, frames_sent, reason)
+                        .await;
+                }
                 other => {
                     warn!(session_id, header = ?other, "ignoring unexpected client frame");
                 }
@@ -312,6 +449,7 @@ async fn handle_connection(
     };
 
     writer_handle.abort();
+    streams.client_disconnected(session_id).await;
     registry.unregister(session_id).await;
     info!(session_id, hostname = %info.hostname, %peer_addr, "client disconnected");
 
