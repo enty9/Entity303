@@ -1,10 +1,15 @@
 use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 use thiserror::Error;
+
+static MOCK_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Captured screen image ready to be sent as binary payload to the server.
 #[derive(Debug, Clone)]
@@ -79,17 +84,23 @@ impl ScreenCapturer for MockCapturer {
     ) -> Pin<Box<dyn Future<Output = Result<CapturedImage, CaptureError>> + Send + '_>> {
         let width = self.width;
         let height = self.height;
-        let offset = (display.unwrap_or(0) as u32).wrapping_mul(37);
+        let seq = MOCK_FRAME_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+        let offset = (display.unwrap_or(0) as u32)
+            .wrapping_mul(37)
+            .wrapping_add(seq.wrapping_mul(19));
+        let bar_x = (seq.wrapping_mul(24)) % width.max(1);
         Box::pin(async move {
             let mut img = RgbaImage::new(width, height);
             for (x, y, pixel) in img.enumerate_pixels_mut() {
                 let border = x < 4 || y < 4 || x >= width - 4 || y >= height - 4;
                 if border {
                     *pixel = Rgba([230, 80, 50, 255]);
+                } else if x >= bar_x && x < bar_x.saturating_add(18) {
+                    *pixel = Rgba([250, 245, 220, 255]);
                 } else {
                     let r = (((x + offset) * 255) / width.max(1)) as u8;
                     let g = ((y * 255) / height.max(1)) as u8;
-                    let stripe = if (x + y) % 40 < 4 { 220 } else { 90 };
+                    let stripe = if (x + y + seq * 6) % 40 < 4 { 220 } else { 90 };
                     *pixel = Rgba([r, g, stripe, 255]);
                 }
             }
@@ -103,6 +114,34 @@ impl ScreenCapturer for MockCapturer {
             })
         })
     }
+}
+
+/// Downscale (if wider than `max_width`) and JPEG-encode a captured image for low-bandwidth
+/// real-time streaming.
+pub fn encode_stream_jpeg(
+    image_bytes: &[u8],
+    max_width: Option<u32>,
+    quality: u8,
+) -> Result<(u32, u32, Vec<u8>), CaptureError> {
+    let mut dyn_img = image::load_from_memory(image_bytes)?;
+    if let Some(target_w) = max_width.filter(|&w| w >= 64) {
+        if dyn_img.width() > target_w {
+            let target_h = ((u64::from(dyn_img.height()) * u64::from(target_w))
+                / u64::from(dyn_img.width().max(1)))
+            .max(1) as u32;
+            dyn_img = dyn_img.resize_exact(target_w, target_h, FilterType::Triangle);
+        }
+    }
+
+    let rgb = dyn_img.to_rgb8();
+    let width = rgb.width();
+    let height = rgb.height();
+
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 95));
+    encoder.encode(rgb.as_raw(), width, height, ColorType::Rgb8.into())?;
+
+    Ok((width, height, out))
 }
 
 pub(crate) fn encode_rgba_png(img: &RgbaImage) -> Result<Vec<u8>, CaptureError> {
@@ -596,6 +635,14 @@ mod tests {
         let decoded = image::load_from_memory(&shot.png_bytes).unwrap();
         assert_eq!(decoded.width(), 320);
         assert_eq!(decoded.height(), 180);
+
+        let (w, h, jpeg) = encode_stream_jpeg(&shot.png_bytes, Some(160), 75).unwrap();
+        assert_eq!(w, 160);
+        assert_eq!(h, 90);
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let decoded_jpeg = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(decoded_jpeg.width(), 160);
+        assert_eq!(decoded_jpeg.height(), 90);
     }
 
     #[cfg(target_os = "linux")]

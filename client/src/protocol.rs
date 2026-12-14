@@ -94,6 +94,23 @@ pub enum MessageHeader {
         request_id: u64,
         result: CommandResult,
     },
+    /// Asynchronous video frame pushed by client while screen streaming is active.
+    /// Encoded image bytes (JPEG/PNG) are carried in `Frame::payload`.
+    StreamFrame {
+        stream_id: u64,
+        sequence: u64,
+        timestamp_ms: i64,
+        width: u32,
+        height: u32,
+        format: String,
+        backend: String,
+    },
+    /// Sent by client when an active screen stream ends.
+    StreamEnded {
+        stream_id: u64,
+        frames_sent: u64,
+        reason: String,
+    },
 }
 
 /// Extensible set of commands the server can dispatch to connected clients.
@@ -107,6 +124,22 @@ pub enum CommandKind {
         #[serde(default)]
         display: Option<usize>,
     },
+    /// Start continuously capturing and streaming the screen over the encrypted channel.
+    StartStream {
+        /// Target capture rate in frames per second (clamped by client to 1..=30).
+        fps: u8,
+        /// Optional maximum output width in pixels for aspect-preserving downscaling.
+        #[serde(default)]
+        max_width: Option<u32>,
+        /// Optional JPEG quality (1..=100, defaults to 70).
+        #[serde(default)]
+        quality: Option<u8>,
+        /// Optional display index.
+        #[serde(default)]
+        display: Option<usize>,
+    },
+    /// Stop the currently active screen stream on the client.
+    StopStream,
 }
 
 /// Structured command execution result carried inside `MessageHeader::Response`.
@@ -121,6 +154,17 @@ pub enum CommandResult {
         height: u32,
         format: String,
         backend: String,
+    },
+    /// Reply to `CommandKind::StartStream`.
+    StreamStarted {
+        stream_id: u64,
+        fps: u8,
+        max_width: Option<u32>,
+    },
+    /// Reply to `CommandKind::StopStream`.
+    StreamStopped {
+        stream_id: Option<u64>,
+        frames_sent: u64,
     },
     /// Error returned if command execution fails on the client.
     Error { message: String },
@@ -225,5 +269,27 @@ mod tests {
         write_frame(&mut tx, &welcome).await.unwrap();
         let decoded_welcome = read_frame(&mut rx).await.unwrap();
         assert_eq!(decoded_welcome, welcome);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_stream_stop_command_and_result() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+
+        let stop = Frame::new(MessageHeader::Command {
+            request_id: 10,
+            command: CommandKind::StopStream,
+        });
+        write_frame(&mut tx, &stop).await.unwrap();
+        assert_eq!(read_frame(&mut rx).await.unwrap(), stop);
+
+        let reply = Frame::new(MessageHeader::Response {
+            request_id: 10,
+            result: CommandResult::StreamStopped {
+                stream_id: Some(3),
+                frames_sent: 45,
+            },
+        });
+        write_frame(&mut tx, &reply).await.unwrap();
+        assert_eq!(read_frame(&mut rx).await.unwrap(), reply);
     }
 }

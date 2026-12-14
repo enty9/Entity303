@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
@@ -14,6 +14,8 @@ use crate::protocol::{
 use crate::tls;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_QUEUE_CAPACITY: usize = 32;
+const STREAM_QUEUE_CAPACITY: usize = 2;
 
 /// Runtime configuration for the encrypted client session.
 #[derive(Debug, Clone)]
@@ -75,12 +77,13 @@ pub async fn run_with_reconnect(
         delay = (delay * 2).min(config.max_reconnect_delay);
     }
 
+    executor.stop_active_streams().await;
     info!("client shut down cleanly");
     Ok(())
 }
 
-/// Open a single TCP+TLS 1.3 connection, complete the `Hello`/`Welcome` handshake, and process
-/// server commands over the same encrypted channel until closed or shut down.
+/// Open a single TCP+TLS 1.3 connection, complete the `Hello`/`Welcome` handshake, and multiplex
+/// command responses + live screen stream frames over the same encrypted TCP stream.
 pub async fn run_once(
     config: &SessionConfig,
     connector: &TlsConnector,
@@ -151,13 +154,38 @@ pub async fn run_once(
         }
     };
 
-    // 3. Receive commands from server and send replies over the same encrypted TCP stream.
-    loop {
+    // 3. Dedicated writer task prioritizing control responses over live stream frames.
+    let (control_tx, mut control_rx) = mpsc::channel::<Frame>(CONTROL_QUEUE_CAPACITY);
+    let (stream_tx, mut stream_rx) = mpsc::channel::<Frame>(STREAM_QUEUE_CAPACITY);
+
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                maybe_ctrl = control_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(frame) => Some(frame),
+                        None => break,
+                    }
+                }
+                maybe_stream = stream_rx.recv() => maybe_stream,
+            };
+
+            let Some(frame) = next_frame else {
+                break;
+            };
+            write_frame(&mut writer, &frame).await?;
+        }
+        Ok::<(), ProtocolError>(())
+    });
+
+    // 4. Receive commands from server concurrently with active streaming.
+    let session_res: Result<()> = loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     info!(session_id, "shutdown requested; closing TLS channel");
-                    return Ok(());
+                    break Ok(());
                 }
             }
             frame_res = read_frame(&mut reader) => {
@@ -165,25 +193,38 @@ pub async fn run_once(
                     Ok(frame) => match frame.header {
                         MessageHeader::Command { request_id, command } => {
                             info!(session_id, request_id, ?command, "received command from server");
-                            let (result, payload) = executor.execute(command).await;
-                            let payload_len = payload.len();
-                            let response = Frame::with_payload(
-                                MessageHeader::Response { request_id, result },
-                                payload,
-                            );
-                            write_frame(&mut writer, &response)
-                                .await
-                                .context("failed to send command response frame")?;
-                            info!(session_id, request_id, payload_len, "sent response over TLS channel");
+                            let exec = Arc::clone(&executor);
+                            let ctrl = control_tx.clone();
+                            let strm = stream_tx.clone();
+                            tokio::spawn(async move {
+                                let (result, payload) = exec.execute(command, &strm, &ctrl).await;
+                                let payload_len = payload.len();
+                                let response = Frame::with_payload(
+                                    MessageHeader::Response { request_id, result },
+                                    payload,
+                                );
+                                if let Err(err) = ctrl.send(response).await {
+                                    warn!(session_id, request_id, error = %err, "failed to enqueue response");
+                                } else {
+                                    info!(session_id, request_id, payload_len, "sent response over TLS channel");
+                                }
+                            });
                         }
                         other => {
                             warn!(session_id, header = ?other, "ignoring unexpected server frame");
                         }
                     },
-                    Err(ProtocolError::ConnectionClosed) => return Ok(()),
-                    Err(err) => return Err(err).context("error reading command frame from server"),
+                    Err(ProtocolError::ConnectionClosed) => break Ok(()),
+                    Err(err) => break Err(err).context("error reading command frame from server"),
                 }
             }
         }
-    }
+    };
+
+    executor.stop_active_streams().await;
+    drop(control_tx);
+    drop(stream_tx);
+    writer_handle.abort();
+
+    session_res
 }

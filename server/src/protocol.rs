@@ -94,6 +94,23 @@ pub enum MessageHeader {
         request_id: u64,
         result: CommandResult,
     },
+    /// Asynchronous video frame pushed by client while screen streaming is active.
+    /// Encoded image bytes (JPEG/PNG) are carried in `Frame::payload`.
+    StreamFrame {
+        stream_id: u64,
+        sequence: u64,
+        timestamp_ms: i64,
+        width: u32,
+        height: u32,
+        format: String,
+        backend: String,
+    },
+    /// Sent by client when an active screen stream ends.
+    StreamEnded {
+        stream_id: u64,
+        frames_sent: u64,
+        reason: String,
+    },
 }
 
 /// Extensible set of commands the server can dispatch to connected clients.
@@ -107,6 +124,22 @@ pub enum CommandKind {
         #[serde(default)]
         display: Option<usize>,
     },
+    /// Start continuously capturing and streaming the screen over the encrypted channel.
+    StartStream {
+        /// Target capture rate in frames per second (clamped by client to 1..=30).
+        fps: u8,
+        /// Optional maximum output width in pixels for aspect-preserving downscaling.
+        #[serde(default)]
+        max_width: Option<u32>,
+        /// Optional JPEG quality (1..=100, defaults to 70).
+        #[serde(default)]
+        quality: Option<u8>,
+        /// Optional display index.
+        #[serde(default)]
+        display: Option<usize>,
+    },
+    /// Stop the currently active screen stream on the client.
+    StopStream,
 }
 
 /// Structured command execution result carried inside `MessageHeader::Response`.
@@ -121,6 +154,17 @@ pub enum CommandResult {
         height: u32,
         format: String,
         backend: String,
+    },
+    /// Reply to `CommandKind::StartStream`.
+    StreamStarted {
+        stream_id: u64,
+        fps: u8,
+        max_width: Option<u32>,
+    },
+    /// Reply to `CommandKind::StopStream`.
+    StreamStopped {
+        stream_id: Option<u64>,
+        frames_sent: u64,
     },
     /// Error returned if command execution fails on the client.
     Error { message: String },
@@ -262,5 +306,45 @@ mod tests {
 
         let err = read_frame(&mut rx).await.unwrap_err();
         assert!(matches!(err, ProtocolError::PayloadTooLarge(_)));
+    }
+
+    #[tokio::test]
+    async fn roundtrip_stream_commands_and_frames() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+
+        let start = Frame::new(MessageHeader::Command {
+            request_id: 9,
+            command: CommandKind::StartStream {
+                fps: 5,
+                max_width: Some(800),
+                quality: Some(70),
+                display: None,
+            },
+        });
+        write_frame(&mut tx, &start).await.unwrap();
+        assert_eq!(read_frame(&mut rx).await.unwrap(), start);
+
+        let frame = Frame::with_payload(
+            MessageHeader::StreamFrame {
+                stream_id: 3,
+                sequence: 12,
+                timestamp_ms: 1_700_000_000_000,
+                width: 800,
+                height: 450,
+                format: "jpeg".to_string(),
+                backend: "mock".to_string(),
+            },
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+        );
+        write_frame(&mut tx, &frame).await.unwrap();
+        assert_eq!(read_frame(&mut rx).await.unwrap(), frame);
+
+        let ended = Frame::new(MessageHeader::StreamEnded {
+            stream_id: 3,
+            frames_sent: 12,
+            reason: "stopped by server".to_string(),
+        });
+        write_frame(&mut tx, &ended).await.unwrap();
+        assert_eq!(read_frame(&mut rx).await.unwrap(), ended);
     }
 }
