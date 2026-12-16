@@ -124,21 +124,22 @@ pub enum CommandKind {
         #[serde(default)]
         display: Option<usize>,
     },
-    /// Start continuously capturing and streaming the screen over the encrypted channel.
+    /// Start continuously capturing and streaming real screen video (H.264) over the TLS channel.
     StartStream {
-        /// Target capture rate in frames per second (clamped by client to 1..=30).
+        /// Target capture rate in frames per second (clamped by client to 1..=60).
         fps: u8,
-        /// Optional maximum output width in pixels for aspect-preserving downscaling.
+        /// Target output video width in pixels (rounded to even, >= 64).
+        width: u32,
+        /// Target output video height in pixels (rounded to even, >= 64).
+        height: u32,
+        /// Optional target H.264 bitrate in kbps (auto-selected when omitted).
         #[serde(default)]
-        max_width: Option<u32>,
-        /// Optional JPEG quality (1..=100, defaults to 70).
-        #[serde(default)]
-        quality: Option<u8>,
-        /// Optional display index.
+        bitrate_kbps: Option<u32>,
+        /// Optional display index (X11 / macOS).
         #[serde(default)]
         display: Option<usize>,
     },
-    /// Stop the currently active screen stream on the client.
+    /// Stop the currently active screen video stream on the client.
     StopStream,
 }
 
@@ -159,7 +160,10 @@ pub enum CommandResult {
     StreamStarted {
         stream_id: u64,
         fps: u8,
-        max_width: Option<u32>,
+        width: u32,
+        height: u32,
+        codec: String,
+        backend: String,
     },
     /// Reply to `CommandKind::StopStream`.
     StreamStopped {

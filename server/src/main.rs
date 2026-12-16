@@ -72,6 +72,10 @@ struct RunArgs {
     #[arg(long, default_value = "screenshots")]
     screenshots_dir: PathBuf,
 
+    /// Directory where recorded H.264 video streams are stored.
+    #[arg(long, default_value = "recordings")]
+    recordings_dir: PathBuf,
+
     /// Timeout in seconds while waiting for a client command response.
     #[arg(long, default_value_t = 30)]
     command_timeout: u64,
@@ -151,6 +155,7 @@ async fn run_server(args: RunArgs) -> Result<()> {
         registry,
         streams,
         args.screenshots_dir,
+        args.recordings_dir,
         Duration::from_secs(args.command_timeout),
         shutdown_tx,
     )

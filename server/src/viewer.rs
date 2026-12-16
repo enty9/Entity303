@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use image::imageops::FilterType;
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
+use tracing::{debug, warn};
 
-use crate::stream::StreamState;
+use crate::stream::{IncomingStreamFrame, StreamEvent, StreamSubscription};
 
 const COMPOSITE_COALESCE: Duration = Duration::from_millis(25);
 
@@ -30,47 +35,53 @@ pub fn grid_layout(count: usize) -> (usize, usize) {
     }
 }
 
-/// Render an encoded image (JPEG/PNG) into exact-size ANSI 24-bit TrueColor half-block (`▀`) lines.
-///
-/// Every returned line has an exact visible width of `cols` terminal cells, and the vector has
-/// an exact length of `char_rows`, making it safe to compose multiple streams side-by-side in a
-/// tiled grid without horizontal/vertical misalignment.
-pub fn render_halfblock_lines(
-    image_bytes: &[u8],
-    cols: u16,
-    char_rows: u16,
-) -> Result<Vec<String>> {
-    let dyn_img = image::load_from_memory(image_bytes)?;
-    let box_w = u32::from(cols.clamp(12, 200));
-    let box_rows = u32::from(char_rows.clamp(4, 60));
-    let box_h = box_rows * 2;
+/// Compute aspect-preserving target pixel dimensions `(dst_w, dst_h)` (even `dst_h >= 2`) inside
+/// a terminal tile of `box_cols × box_rows` character cells (2 vertical pixels per cell).
+pub fn fit_tile_pixels(src_w: u32, src_h: u32, box_cols: u16, box_rows: u16) -> (u32, u32) {
+    let max_w = u32::from(box_cols.clamp(12, 200));
+    let max_h = u32::from(box_rows.clamp(4, 60)) * 2;
+    let src_w = src_w.max(1);
+    let src_h = src_h.max(1);
 
-    let src_w = dyn_img.width().max(1);
-    let src_h = dyn_img.height().max(1);
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let dst_w = (((src_w as f64 * scale).round() as u32).clamp(2, max_w) / 2).max(1) * 2;
+    let dst_h = (((src_h as f64 * scale).round() as u32).clamp(2, max_h) / 2).max(1) * 2;
+    (dst_w, dst_h)
+}
 
-    let scale = (box_w as f64 / src_w as f64).min(box_h as f64 / src_h as f64);
-    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(2, box_w);
-    let raw_h = ((src_h as f64 * scale).round() as u32).clamp(2, box_h);
-    let dst_h = (raw_h / 2).max(1) * 2;
+/// Convert raw `rgb24` pixels (`img_w × img_h`, even `img_h`) into exact-size ANSI 24-bit
+/// TrueColor half-block (`▀`) lines centered inside `box_cols × box_rows`.
+pub fn render_rgb24_lines(
+    rgb: &[u8],
+    img_w: u32,
+    img_h: u32,
+    box_cols: u16,
+    box_rows: u16,
+) -> Vec<String> {
+    let box_w = usize::from(box_cols.clamp(12, 200));
+    let box_h_rows = usize::from(box_rows.clamp(4, 60));
+    let dst_w = (img_w as usize).min(box_w);
+    let dst_h = ((img_h as usize).min(box_h_rows * 2) / 2) * 2;
 
-    let resized = dyn_img
-        .resize_exact(dst_w, dst_h, FilterType::Triangle)
-        .to_rgb8();
+    if dst_w == 0 || dst_h < 2 || rgb.len() < (img_w as usize) * (img_h as usize) * 3 {
+        return placeholder_lines("invalid frame buffer", box_cols, box_rows);
+    }
 
-    let pad_left = ((box_w - dst_w) / 2) as usize;
-    let pad_right = (box_w as usize).saturating_sub(pad_left + dst_w as usize);
-    let img_rows = (dst_h / 2) as usize;
-    let pad_top = ((box_rows as usize).saturating_sub(img_rows)) / 2;
+    let pad_left = (box_w.saturating_sub(dst_w)) / 2;
+    let pad_right = box_w.saturating_sub(pad_left + dst_w);
+    let img_rows = dst_h / 2;
+    let pad_top = (box_h_rows.saturating_sub(img_rows)) / 2;
 
-    let blank_line = format!("\x1b[48;2;18;18;24m{}\x1b[0m", " ".repeat(box_w as usize));
-    let mut lines = Vec::with_capacity(box_rows as usize);
+    let blank_line = format!("\x1b[48;2;18;18;24m{}\x1b[0m", " ".repeat(box_w));
+    let mut lines = Vec::with_capacity(box_h_rows);
 
     for _ in 0..pad_top {
         lines.push(blank_line.clone());
     }
 
+    let stride = (img_w as usize) * 3;
     for y in (0..dst_h).step_by(2) {
-        let mut line = String::with_capacity((box_w as usize) * 20);
+        let mut line = String::with_capacity(box_w * 20);
         if pad_left > 0 {
             line.push_str("\x1b[48;2;18;18;24m");
             for _ in 0..pad_left {
@@ -80,10 +91,14 @@ pub fn render_halfblock_lines(
 
         let mut prev_fg: Option<[u8; 3]> = None;
         let mut prev_bg: Option<[u8; 3]> = None;
+        let row_top = y * stride;
+        let row_bot = (y + 1) * stride;
 
         for x in 0..dst_w {
-            let top = resized.get_pixel(x, y).0;
-            let bot = resized.get_pixel(x, y + 1).0;
+            let off_t = row_top + x * 3;
+            let off_b = row_bot + x * 3;
+            let top = [rgb[off_t], rgb[off_t + 1], rgb[off_t + 2]];
+            let bot = [rgb[off_b], rgb[off_b + 1], rgb[off_b + 2]];
 
             match (prev_fg == Some(top), prev_bg == Some(bot)) {
                 (true, true) => {}
@@ -121,11 +136,32 @@ pub fn render_halfblock_lines(
         lines.push(line);
     }
 
-    while lines.len() < box_rows as usize {
+    while lines.len() < box_h_rows {
         lines.push(blank_line.clone());
     }
 
-    Ok(lines)
+    lines
+}
+
+/// Render an encoded still image (JPEG/PNG) into exact-size ANSI 24-bit TrueColor half-block (`▀`)
+/// lines centered inside `cols × char_rows`.
+pub fn render_halfblock_lines(
+    image_bytes: &[u8],
+    cols: u16,
+    char_rows: u16,
+) -> Result<Vec<String>> {
+    let dyn_img = image::load_from_memory(image_bytes)?;
+    let (dst_w, dst_h) = fit_tile_pixels(dyn_img.width(), dyn_img.height(), cols, char_rows);
+    let resized = dyn_img
+        .resize_exact(dst_w, dst_h, FilterType::Triangle)
+        .to_rgb8();
+    Ok(render_rgb24_lines(
+        resized.as_raw(),
+        dst_w,
+        dst_h,
+        cols,
+        char_rows,
+    ))
 }
 
 /// Render an encoded image (JPEG/PNG) into a multi-line ANSI 24-bit TrueColor half-block (`▀`)
@@ -139,7 +175,7 @@ pub fn render_halfblock_ansi(image_bytes: &[u8], cols: u16, char_rows: u16) -> R
 pub struct WatchTarget {
     pub session_id: u64,
     pub label: String,
-    pub rx: watch::Receiver<Option<StreamState>>,
+    pub sub: StreamSubscription,
 }
 
 /// Snapshot of one tile ready to be stitched into the multi-client grid.
@@ -243,7 +279,9 @@ fn placeholder_lines(message: &str, cols: u16, rows: u16) -> Vec<String> {
     for r in 0..h {
         if r == mid {
             let text = fit_text(message, w);
-            lines.push(format!("\x1b[38;2;150;155;170;48;2;18;18;24m{text}\x1b[0m"));
+            lines.push(format!(
+                "\x1b[38;2;150;155;170;48;2;18;18;24m{text}\x1b[0m"
+            ));
         } else {
             lines.push(empty.clone());
         }
@@ -280,7 +318,7 @@ fn compute_tile_geometry(
     grid_rows: usize,
 ) -> (u16, u16, u16) {
     let total_cols = total_cols.clamp(40, 220);
-    let total_rows = total_rows.clamp(10, 44);
+    let total_rows = total_rows.clamp(10, 48);
 
     let sep_cols = grid_cols.saturating_sub(1) * 3;
     let tile_cols = ((usize::from(total_cols).saturating_sub(sep_cols)) / grid_cols.max(1))
@@ -289,14 +327,14 @@ fn compute_tile_geometry(
     // Viewport lines = 1 banner + grid_rows*(1 tile header + tile_rows) + (grid_rows - 1) dividers + 1 bottom bar
     let overhead_rows = 2 + grid_rows + grid_rows.saturating_sub(1);
     let avail_img_rows = usize::from(total_rows).saturating_sub(overhead_rows);
-    let tile_rows = (avail_img_rows / grid_rows.max(1)).clamp(4, 30) as u16;
+    let tile_rows = (avail_img_rows / grid_rows.max(1)).clamp(4, 34) as u16;
 
     let actual_viewport_lines = (overhead_rows + grid_rows * usize::from(tile_rows)) as u16;
     (tile_cols, tile_rows, actual_viewport_lines)
 }
 
-/// Manages a pinned top-of-terminal live video mosaic (1 or multiple clients simultaneously)
-/// using ANSI scroll regions (`DECSTBM`), while keeping the lower console area free for commands.
+/// Manages a pinned top-of-terminal live video mosaic (decoding real H.264 streams from 1 or
+/// multiple clients simultaneously) while keeping the lower console area free for commands.
 #[derive(Default)]
 pub struct TerminalViewer {
     watching_sessions: Vec<u64>,
@@ -329,7 +367,7 @@ impl TerminalViewer {
         (self.viewport_cols, self.viewport_rows)
     }
 
-    /// Attach the live multi-client mosaic renderer to one or more client stream receivers.
+    /// Attach the live multi-client mosaic renderer to one or more client video subscriptions.
     pub async fn set_sessions(
         &mut self,
         targets: Vec<WatchTarget>,
@@ -356,9 +394,9 @@ impl TerminalViewer {
                 (
                     t.session_id,
                     TileSnapshot {
-                        header: format!("#{} {} | waiting...", t.session_id, t.label),
+                        header: format!("#{} {} | waiting for H.264...", t.session_id, t.label),
                         is_live: false,
-                        lines: placeholder_lines("waiting for frames...", tile_cols, tile_rows),
+                        lines: placeholder_lines("waiting for video stream...", tile_cols, tile_rows),
                     },
                 )
             })
@@ -392,71 +430,21 @@ impl TerminalViewer {
 
         let mut tasks = Vec::with_capacity(targets.len() + 1);
 
-        // Spawn one lightweight frame-decoder task per watched client stream.
         for target in targets {
             let tiles_ref = Arc::clone(&shared_tiles);
             let notify_ref = Arc::clone(&redraw_notify);
-            let mut tile_stop = stop_rx.clone();
-            let mut rx = target.rx;
-            let session_id = target.session_id;
-            let label = target.label;
+            let tile_stop = stop_rx.clone();
 
             let handle = tokio::spawn(async move {
-                let started = Instant::now();
-                let mut rendered_frames: u64 = 0;
-
-                // Render buffered frame immediately if the client is already streaming.
-                let initial_state = rx.borrow_and_update().clone();
-                if let Some(state) = initial_state {
-                    let ended = process_tile_state(
-                        state,
-                        session_id,
-                        &label,
-                        tile_cols,
-                        tile_rows,
-                        started,
-                        &mut rendered_frames,
-                        &tiles_ref,
-                    )
-                    .await;
-                    notify_ref.notify_one();
-                    if ended {
-                        return;
-                    }
-                }
-
-                loop {
-                    tokio::select! {
-                        changed = tile_stop.changed() => {
-                            if changed.is_err() || *tile_stop.borrow() {
-                                break;
-                            }
-                        }
-                        updated = rx.changed() => {
-                            if updated.is_err() {
-                                break;
-                            }
-                            let state = rx.borrow_and_update().clone();
-                            if let Some(state) = state {
-                                let ended = process_tile_state(
-                                    state,
-                                    session_id,
-                                    &label,
-                                    tile_cols,
-                                    tile_rows,
-                                    started,
-                                    &mut rendered_frames,
-                                    &tiles_ref,
-                                )
-                                .await;
-                                notify_ref.notify_one();
-                                if ended {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+                run_tile_worker(
+                    target,
+                    tile_cols,
+                    tile_rows,
+                    tile_stop,
+                    tiles_ref,
+                    notify_ref,
+                )
+                .await;
             });
             tasks.push(handle);
         }
@@ -475,7 +463,6 @@ impl TerminalViewer {
                         }
                     }
                     _ = comp_notify.notified() => {
-                        // Coalesce closely-arriving frames from multiple clients into one paint.
                         tokio::time::sleep(COMPOSITE_COALESCE).await;
                         if *comp_stop.borrow() {
                             break;
@@ -532,35 +519,105 @@ impl TerminalViewer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_tile_state(
-    state: StreamState,
-    session_id: u64,
-    label: &str,
-    tile_cols: u16,
-    tile_rows: u16,
-    started: Instant,
-    rendered_frames: &mut u64,
-    shared_tiles: &Arc<Mutex<HashMap<u64, TileSnapshot>>>,
-) -> bool {
-    match state {
-        StreamState::Active(frame) => {
-            *rendered_frames += 1;
-            let fps = *rendered_frames as f64 / started.elapsed().as_secs_f64().max(0.001);
-            let payload = frame.payload.clone();
-            let rendered = tokio::task::spawn_blocking(move || {
-                render_halfblock_lines(&payload, tile_cols, tile_rows)
-            })
-            .await;
+/// Active per-tile low-delay FFmpeg H.264 decoder feeding raw RGB24 frames into the mosaic tile.
+struct H264TileDecoder {
+    stream_id: u64,
+    src_width: u32,
+    src_height: u32,
+    stdin: ChildStdin,
+    bytes_fed: Arc<AtomicU64>,
+    child: Child,
+    reader_task: JoinHandle<()>,
+}
 
-            if let Ok(Ok(lines)) = rendered {
+impl H264TileDecoder {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        session_id: u64,
+        label: String,
+        stream_id: u64,
+        src_width: u32,
+        src_height: u32,
+        backend: String,
+        tile_cols: u16,
+        tile_rows: u16,
+        shared_tiles: Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+        redraw_notify: Arc<Notify>,
+    ) -> Result<Self> {
+        let (dst_w, dst_h) = fit_tile_pixels(src_width, src_height, tile_cols, tile_rows);
+        let scale = format!("scale={dst_w}:{dst_h}");
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-probesize",
+            "4096",
+            "-analyzeduration",
+            "50000",
+            "-flags",
+            "low_delay",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-fps_mode",
+            "passthrough",
+            "-vf",
+            &scale,
+            "-pix_fmt",
+            "rgb24",
+            "-flush_packets",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("failed to spawn ffmpeg H.264 decoder: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg decoder stdin missing"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg decoder stdout missing"))?;
+
+        let bytes_fed = Arc::new(AtomicU64::new(0));
+        let bytes_ref = Arc::clone(&bytes_fed);
+        let src_w_atomic = Arc::new(AtomicU32::new(src_width));
+        let src_h_atomic = Arc::new(AtomicU32::new(src_height));
+
+        let reader_task = tokio::spawn(async move {
+            let frame_bytes = (dst_w as usize) * (dst_h as usize) * 3;
+            let mut buf = vec![0u8; frame_bytes];
+            let started = Instant::now();
+            let mut decoded_frames: u64 = 0;
+
+            loop {
+                if stdout.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                decoded_frames += 1;
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let fps = decoded_frames as f64 / elapsed;
+                let kbps = (bytes_ref.load(Ordering::Relaxed) as f64 * 8.0) / (elapsed * 1000.0);
+                let lines = render_rgb24_lines(&buf, dst_w, dst_h, tile_cols, tile_rows);
+
                 let header = format!(
-                    "#{session_id} {label} | {}x{} {:.1}fps {:.1}K #{}",
-                    frame.width,
-                    frame.height,
+                    "#{session_id} {label} | {}x{} h264 {:.1}fps {:.0}kbps ({backend})",
+                    src_w_atomic.load(Ordering::Relaxed),
+                    src_h_atomic.load(Ordering::Relaxed),
                     fps,
-                    frame.payload.len() as f64 / 1024.0,
-                    frame.sequence,
+                    kbps
                 );
                 shared_tiles.lock().await.insert(
                     session_id,
@@ -570,25 +627,199 @@ async fn process_tile_state(
                         lines,
                     },
                 );
+                redraw_notify.notify_one();
             }
-            false
-        }
-        StreamState::Ended {
+        });
+
+        Ok(Self {
             stream_id,
-            frames_sent,
-            reason,
-        } => {
-            let header = format!("#{session_id} {label} | ENDED (s#{stream_id}, {frames_sent}f)");
-            let msg = format!("stream ended: {reason}");
+            src_width,
+            src_height,
+            stdin,
+            bytes_fed,
+            child,
+            reader_task,
+        })
+    }
+
+    async fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.stdin.write_all(bytes).await?;
+        self.stdin.flush().await?;
+        self.bytes_fed
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn stop(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        self.reader_task.abort();
+    }
+}
+
+async fn run_tile_worker(
+    target: WatchTarget,
+    tile_cols: u16,
+    tile_rows: u16,
+    mut stop_rx: watch::Receiver<bool>,
+    shared_tiles: Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+    redraw_notify: Arc<Notify>,
+) {
+    let session_id = target.session_id;
+    let label = target.label;
+    let mut rx = target.sub.rx;
+    let mut decoder: Option<H264TileDecoder> = None;
+
+    // Feed cached GOP bootstrap chunks immediately so late-joining viewers start decoding right away.
+    for chunk in target.sub.bootstrap {
+        handle_chunk(
+            chunk,
+            session_id,
+            &label,
+            tile_cols,
+            tile_rows,
+            &mut decoder,
+            &shared_tiles,
+            &redraw_notify,
+        )
+        .await;
+    }
+
+    loop {
+        tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            evt = rx.recv() => {
+                match evt {
+                    Ok(StreamEvent::Chunk(chunk)) => {
+                        handle_chunk(
+                            chunk,
+                            session_id,
+                            &label,
+                            tile_cols,
+                            tile_rows,
+                            &mut decoder,
+                            &shared_tiles,
+                            &redraw_notify,
+                        ).await;
+                    }
+                    Ok(StreamEvent::Ended { stream_id, frames_sent, reason }) => {
+                        if let Some(dec) = decoder.take() {
+                            dec.stop().await;
+                        }
+                        let header = format!("#{session_id} {label} | ENDED (s#{stream_id}, {frames_sent}c)");
+                        let msg = format!("stream ended: {reason}");
+                        shared_tiles.lock().await.insert(
+                            session_id,
+                            TileSnapshot {
+                                header,
+                                is_live: false,
+                                lines: placeholder_lines(&msg, tile_cols, tile_rows),
+                            },
+                        );
+                        redraw_notify.notify_one();
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!(session_id, skipped, "viewer lagged behind H.264 stream");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    if let Some(dec) = decoder.take() {
+        dec.stop().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chunk(
+    chunk: Arc<IncomingStreamFrame>,
+    session_id: u64,
+    label: &str,
+    tile_cols: u16,
+    tile_rows: u16,
+    decoder: &mut Option<H264TileDecoder>,
+    shared_tiles: &Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+    redraw_notify: &Arc<Notify>,
+) {
+    if chunk.format == "h264" {
+        let needs_restart = match decoder.as_ref() {
+            Some(dec) => {
+                dec.stream_id != chunk.stream_id
+                    || dec.src_width != chunk.width
+                    || dec.src_height != chunk.height
+            }
+            None => true,
+        };
+
+        if needs_restart {
+            if let Some(old) = decoder.take() {
+                old.stop().await;
+            }
+            match H264TileDecoder::spawn(
+                session_id,
+                label.to_string(),
+                chunk.stream_id,
+                chunk.width,
+                chunk.height,
+                chunk.backend.clone(),
+                tile_cols,
+                tile_rows,
+                Arc::clone(shared_tiles),
+                Arc::clone(redraw_notify),
+            ) {
+                Ok(dec) => *decoder = Some(dec),
+                Err(err) => {
+                    warn!(session_id, error = %err, "failed to spawn H.264 tile decoder");
+                    shared_tiles.lock().await.insert(
+                        session_id,
+                        TileSnapshot {
+                            header: format!("#{session_id} {label} | decoder error"),
+                            is_live: false,
+                            lines: placeholder_lines(&err.to_string(), tile_cols, tile_rows),
+                        },
+                    );
+                    redraw_notify.notify_one();
+                    return;
+                }
+            }
+        }
+
+        if let Some(dec) = decoder.as_mut() {
+            if let Err(err) = dec.feed(&chunk.payload).await {
+                debug!(session_id, error = %err, "H.264 decoder stdin closed; will restart on next chunk");
+                if let Some(old) = decoder.take() {
+                    old.stop().await;
+                }
+            }
+        }
+    } else {
+        // Fallback path for single-image frames (JPEG/PNG).
+        let payload = chunk.payload.clone();
+        let rendered = tokio::task::spawn_blocking(move || {
+            render_halfblock_lines(&payload, tile_cols, tile_rows)
+        })
+        .await;
+        if let Ok(Ok(lines)) = rendered {
+            let header = format!(
+                "#{session_id} {label} | {}x{} {} #{}",
+                chunk.width, chunk.height, chunk.format, chunk.sequence
+            );
             shared_tiles.lock().await.insert(
                 session_id,
                 TileSnapshot {
                     header,
-                    is_live: false,
-                    lines: placeholder_lines(&msg, tile_cols, tile_rows),
+                    is_live: true,
+                    lines,
                 },
             );
-            true
+            redraw_notify.notify_one();
         }
     }
 }
@@ -600,7 +831,7 @@ fn format_banner(session_ids: &[u64]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[LIVE MULTI-VIEW ({}): {ids} | cmds: view-add/remove/stop, stream-stop <id>, ping <id>]",
+        "[LIVE H.264 MULTI-VIEW ({}): {ids} | cmds: view-add/remove/stop, record <id>, stream-stop <id>, ping <id>]",
         session_ids.len()
     )
 }
@@ -634,13 +865,18 @@ mod tests {
     }
 
     #[test]
-    fn renders_ansi_truecolor_halfblocks_from_image() {
+    fn renders_ansi_truecolor_halfblocks_from_image_and_rgb24() {
         let png = make_png(64, 32, 255, 0, 0);
         let ansi = render_halfblock_ansi(&png, 40, 10).unwrap();
         assert!(ansi.contains('▀'));
         assert!(ansi.contains("\x1b[38;2;"));
         assert!(ansi.contains("\x1b[0m"));
         assert_eq!(ansi.lines().count(), 10);
+
+        let rgb = vec![120u8; 32 * 16 * 3];
+        let lines = render_rgb24_lines(&rgb, 32, 16, 40, 10);
+        assert_eq!(lines.len(), 10);
+        assert!(lines.iter().any(|l| l.contains('▀')));
     }
 
     #[test]
@@ -662,17 +898,17 @@ mod tests {
 
         let tiles = vec![
             TileSnapshot {
-                header: "#1 pc-a | 64x36 5.0fps".to_string(),
+                header: "#1 pc-a | 64x36 h264 15.0fps".to_string(),
                 is_live: true,
                 lines: render_halfblock_lines(&png_a, 30, 6).unwrap(),
             },
             TileSnapshot {
-                header: "#2 pc-b | 64x36 5.0fps".to_string(),
+                header: "#2 pc-b | 64x36 h264 15.0fps".to_string(),
                 is_live: true,
                 lines: render_halfblock_lines(&png_b, 30, 6).unwrap(),
             },
             TileSnapshot {
-                header: "#3 pc-c | 64x36 5.0fps".to_string(),
+                header: "#3 pc-c | 64x36 h264 15.0fps".to_string(),
                 is_live: true,
                 lines: render_halfblock_lines(&png_c, 30, 6).unwrap(),
             },

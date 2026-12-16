@@ -1,6 +1,7 @@
 /target
 /certs
 /screenshots
+/recordings
 **/*.rs.bk
 *.pdb
 .DS_Store

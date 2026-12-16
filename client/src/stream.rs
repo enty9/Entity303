@@ -3,39 +3,39 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::protocol::{Frame, MessageHeader};
-use crate::screenshot::{encode_stream_jpeg, ScreenCapturer};
+use crate::video::{VideoConfig, VideoError, VideoSource};
 
-const MAX_CONSECUTIVE_ERRORS: u32 = 5;
+const VIDEO_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 struct ActiveStream {
     stream_id: u64,
     stop_tx: watch::Sender<bool>,
-    frames_sent: Arc<AtomicU64>,
+    chunks_sent: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
-/// Manages live screen streaming tasks on the client, ensuring clean cancellation and bounded
-/// memory usage via frame-dropping backpressure.
+/// Metadata returned when a real H.264 screen video stream starts successfully.
+#[derive(Debug, Clone)]
+pub struct StartedVideo {
+    pub stream_id: u64,
+    pub fps: u8,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub backend: String,
+}
+
+/// Manages live H.264 screen video capture tasks on the client.
 #[derive(Default)]
 pub struct StreamManager {
     next_stream_id: AtomicU64,
     active: Mutex<Option<ActiveStream>>,
-}
-
-/// Parameters controlling a live screen capture stream.
-#[derive(Debug, Clone, Copy)]
-pub struct StreamParams {
-    pub fps: u8,
-    pub max_width: Option<u32>,
-    pub quality: Option<u8>,
-    pub display: Option<usize>,
 }
 
 impl StreamManager {
@@ -46,42 +46,45 @@ impl StreamManager {
         }
     }
 
-    /// Start a new screen stream (stopping any previous active stream first).
+    /// Start a real continuous screen video stream (stopping any previous active stream first).
     pub async fn start(
         &self,
-        capturer: Arc<dyn ScreenCapturer>,
+        video_source: Arc<dyn VideoSource>,
         stream_tx: mpsc::Sender<Frame>,
         control_tx: mpsc::Sender<Frame>,
-        params: StreamParams,
-    ) -> (u64, u8, Option<u32>) {
-        // Ensure at most one stream runs per client connection.
+        config: VideoConfig,
+    ) -> Result<StartedVideo, VideoError> {
         let _ = self.stop("replaced by new stream").await;
 
+        let mut session = video_source.start(config).await?;
+        let mut stdout = session.take_stdout().ok_or_else(|| {
+            VideoError::Failed("video pipeline did not provide stdout stream".to_string())
+        })?;
+
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let fps = params.fps.clamp(1, 30);
-        let quality = params.quality.unwrap_or(70).clamp(10, 95);
-        let max_width = params.max_width.map(|w| w.max(64));
-        let display_idx = params.display;
+        let codec = session.codec.clone();
+        let backend = session.backend.clone();
+        let eff_cfg = session.config;
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
-        let frames_sent = Arc::new(AtomicU64::new(0));
-        let frames_counter = Arc::clone(&frames_sent);
+        let chunks_sent = Arc::new(AtomicU64::new(0));
+        let chunks_counter = Arc::clone(&chunks_sent);
 
         info!(
             stream_id,
-            fps,
-            ?max_width,
-            quality,
-            ?display_idx,
-            "starting live screen stream"
+            fps = eff_cfg.fps,
+            width = eff_cfg.width,
+            height = eff_cfg.height,
+            bitrate_kbps = eff_cfg.bitrate_kbps,
+            codec = %codec,
+            backend = %backend,
+            "started live H.264 screen video stream"
         );
 
+        let task_codec = codec.clone();
+        let task_backend = backend.clone();
         let task = tokio::spawn(async move {
-            let interval_ms = (1000 / u64::from(fps)).max(33);
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-            let mut consecutive_errors: u32 = 0;
+            let mut buf = vec![0u8; VIDEO_READ_CHUNK_BYTES];
 
             let end_reason = loop {
                 tokio::select! {
@@ -90,88 +93,52 @@ impl StreamManager {
                             break "stopped by request".to_string();
                         }
                     }
-                    _ = ticker.tick() => {
-                        if *stop_rx.borrow() || stream_tx.is_closed() {
-                            break "connection closed".to_string();
-                        }
+                    read_res = stdout.read(&mut buf) => {
+                        match read_res {
+                            Ok(0) => {
+                                break "video capture source ended".to_string();
+                            }
+                            Ok(n) => {
+                                let seq = chunks_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                let frame = Frame::with_payload(
+                                    MessageHeader::StreamFrame {
+                                        stream_id,
+                                        sequence: seq,
+                                        timestamp_ms: Utc::now().timestamp_millis(),
+                                        width: eff_cfg.width,
+                                        height: eff_cfg.height,
+                                        format: task_codec.clone(),
+                                        backend: task_backend.clone(),
+                                    },
+                                    buf[..n].to_vec(),
+                                );
 
-                        match capturer.capture(display_idx).await {
-                            Ok(shot) => {
-                                consecutive_errors = 0;
-                                let backend = shot.backend;
-                                let raw_bytes = shot.png_bytes;
-
-                                let encoded = tokio::task::spawn_blocking(move || {
-                                    encode_stream_jpeg(&raw_bytes, max_width, quality)
-                                })
-                                .await;
-
-                                match encoded {
-                                    Ok(Ok((width, height, jpeg_bytes))) => {
-                                        let seq = frames_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                                        let frame = Frame::with_payload(
-                                            MessageHeader::StreamFrame {
-                                                stream_id,
-                                                sequence: seq,
-                                                timestamp_ms: Utc::now().timestamp_millis(),
-                                                width,
-                                                height,
-                                                format: "jpeg".to_string(),
-                                                backend,
-                                            },
-                                            jpeg_bytes,
-                                        );
-
-                                        match stream_tx.try_send(frame) {
-                                            Ok(()) => {}
-                                            Err(TrySendError::Full(_)) => {
-                                                debug!(
-                                                    stream_id,
-                                                    seq,
-                                                    "dropping stream frame due to network backpressure"
-                                                );
-                                            }
-                                            Err(TrySendError::Closed(_)) => {
-                                                break "connection closed".to_string();
-                                            }
-                                        }
-                                    }
-                                    Ok(Err(err)) => {
-                                        warn!(stream_id, error = %err, "failed to encode stream frame");
-                                    }
-                                    Err(err) => {
-                                        warn!(stream_id, error = %err, "stream encode task panicked");
-                                    }
+                                if stream_tx.send(frame).await.is_err() {
+                                    break "connection closed".to_string();
                                 }
                             }
                             Err(err) => {
-                                consecutive_errors += 1;
-                                warn!(
-                                    stream_id,
-                                    consecutive_errors,
-                                    error = %err,
-                                    "stream screen capture error"
-                                );
-                                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                                    break format!("capture failed: {err}");
-                                }
+                                warn!(stream_id, error = %err, "error reading H.264 video stream");
+                                break format!("video read error: {err}");
                             }
                         }
                     }
                 }
             };
 
-            let total_frames = frames_counter.load(Ordering::Relaxed);
+            session.stop().await;
+
+            let total_chunks = chunks_counter.load(Ordering::Relaxed);
             info!(
                 stream_id,
-                total_frames,
+                total_chunks,
                 reason = %end_reason,
-                "live screen stream stopped"
+                "live H.264 screen video stream stopped"
             );
 
             let ended = Frame::new(MessageHeader::StreamEnded {
                 stream_id,
-                frames_sent: total_frames,
+                frames_sent: total_chunks,
                 reason: end_reason,
             });
             let _ = control_tx.send(ended).await;
@@ -180,30 +147,40 @@ impl StreamManager {
         *self.active.lock().await = Some(ActiveStream {
             stream_id,
             stop_tx,
-            frames_sent,
+            chunks_sent,
             task,
         });
 
-        (stream_id, fps, max_width)
+        Ok(StartedVideo {
+            stream_id,
+            fps: eff_cfg.fps,
+            width: eff_cfg.width,
+            height: eff_cfg.height,
+            codec,
+            backend,
+        })
     }
 
-    /// Stop the currently active screen stream (if any) and wait briefly for clean exit.
+    /// Stop the currently active screen video stream (if any) and wait cleanly for teardown.
     pub async fn stop(&self, reason: &str) -> (Option<u64>, u64) {
         let active = self.active.lock().await.take();
         let Some(stream) = active else {
             return (None, 0);
         };
 
-        debug!(stream_id = stream.stream_id, reason, "stopping active stream");
+        debug!(
+            stream_id = stream.stream_id,
+            reason, "stopping active video stream"
+        );
         let _ = stream.stop_tx.send(true);
         let mut handle = stream.task;
-        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+        if tokio::time::timeout(Duration::from_secs(3), &mut handle)
             .await
             .is_err()
         {
             handle.abort();
         }
-        let sent = stream.frames_sent.load(Ordering::Relaxed);
+        let sent = stream.chunks_sent.load(Ordering::Relaxed);
         (Some(stream.stream_id), sent)
     }
 }

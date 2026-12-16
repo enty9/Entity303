@@ -124,21 +124,22 @@ pub enum CommandKind {
         #[serde(default)]
         display: Option<usize>,
     },
-    /// Start continuously capturing and streaming the screen over the encrypted channel.
+    /// Start continuously capturing and streaming real screen video (H.264) over the TLS channel.
     StartStream {
-        /// Target capture rate in frames per second (clamped by client to 1..=30).
+        /// Target capture rate in frames per second (clamped by client to 1..=60).
         fps: u8,
-        /// Optional maximum output width in pixels for aspect-preserving downscaling.
+        /// Target output video width in pixels (rounded to even, >= 64).
+        width: u32,
+        /// Target output video height in pixels (rounded to even, >= 64).
+        height: u32,
+        /// Optional target H.264 bitrate in kbps (auto-selected when omitted).
         #[serde(default)]
-        max_width: Option<u32>,
-        /// Optional JPEG quality (1..=100, defaults to 70).
-        #[serde(default)]
-        quality: Option<u8>,
-        /// Optional display index.
+        bitrate_kbps: Option<u32>,
+        /// Optional display index (X11 / macOS).
         #[serde(default)]
         display: Option<usize>,
     },
-    /// Stop the currently active screen stream on the client.
+    /// Stop the currently active screen video stream on the client.
     StopStream,
 }
 
@@ -159,7 +160,10 @@ pub enum CommandResult {
     StreamStarted {
         stream_id: u64,
         fps: u8,
-        max_width: Option<u32>,
+        width: u32,
+        height: u32,
+        codec: String,
+        backend: String,
     },
     /// Reply to `CommandKind::StopStream`.
     StreamStopped {
@@ -315,9 +319,10 @@ mod tests {
         let start = Frame::new(MessageHeader::Command {
             request_id: 9,
             command: CommandKind::StartStream {
-                fps: 5,
-                max_width: Some(800),
-                quality: Some(70),
+                fps: 15,
+                width: 1280,
+                height: 720,
+                bitrate_kbps: Some(2000),
                 display: None,
             },
         });
@@ -329,12 +334,12 @@ mod tests {
                 stream_id: 3,
                 sequence: 12,
                 timestamp_ms: 1_700_000_000_000,
-                width: 800,
-                height: 450,
-                format: "jpeg".to_string(),
-                backend: "mock".to_string(),
+                width: 1280,
+                height: 720,
+                format: "h264".to_string(),
+                backend: "pipewire-openh264".to_string(),
             },
-            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+            vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E],
         );
         write_frame(&mut tx, &frame).await.unwrap();
         assert_eq!(read_frame(&mut rx).await.unwrap(), frame);

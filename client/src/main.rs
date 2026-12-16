@@ -13,6 +13,7 @@ use client::commands::CommandExecutor;
 use client::screenshot::{MockCapturer, ScreenCapturer, SystemCapturer};
 use client::session::{self, SessionConfig};
 use client::tls;
+use client::video::{MockVideoSource, SystemVideoSource, VideoSource};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -100,14 +101,21 @@ async fn main() -> Result<()> {
         .client_id
         .unwrap_or_else(|| format!("{hostname}-{}", &short_id[..8]));
 
-    let capturer: Arc<dyn ScreenCapturer> = if cli.mock_screen {
-        info!("using synthetic MockCapturer (--mock-screen)");
-        Arc::new(MockCapturer::default())
-    } else {
-        Arc::new(SystemCapturer)
-    };
+    let (capturer, video_source): (Arc<dyn ScreenCapturer>, Arc<dyn VideoSource>) =
+        if cli.mock_screen {
+            info!("using synthetic MockCapturer & MockVideoSource (--mock-screen)");
+            (
+                Arc::new(MockCapturer::default()),
+                Arc::new(MockVideoSource),
+            )
+        } else {
+            (
+                Arc::new(SystemCapturer),
+                Arc::new(SystemVideoSource::new()),
+            )
+        };
 
-    let executor = Arc::new(CommandExecutor::new(capturer));
+    let executor = Arc::new(CommandExecutor::with_video(capturer, video_source));
     let config = SessionConfig {
         server_addr: cli.addr,
         server_name: cli.server_name,

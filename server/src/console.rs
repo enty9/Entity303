@@ -6,25 +6,28 @@ use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::handler::{
-    request_ping, request_screenshot, request_start_stream, request_stop_stream,
+    request_ping, request_screenshot, request_start_stream, request_stop_stream, StartStreamParams,
 };
 use crate::registry::ClientRegistry;
 use crate::stream::StreamHub;
 use crate::viewer::{TerminalViewer, WatchTarget};
 
-const DEFAULT_STREAM_FPS: u8 = 5;
-const DEFAULT_STREAM_WIDTH: u32 = 640;
-const DEFAULT_MULTI_STREAM_WIDTH: u32 = 480;
-const DEFAULT_STREAM_QUALITY: u8 = 70;
+const DEFAULT_STREAM_FPS: u8 = 15;
+const DEFAULT_STREAM_WIDTH: u32 = 1280;
+const DEFAULT_STREAM_HEIGHT: u32 = 720;
+const DEFAULT_MULTI_STREAM_FPS: u8 = 10;
+const DEFAULT_MULTI_STREAM_WIDTH: u32 = 640;
+const DEFAULT_MULTI_STREAM_HEIGHT: u32 = 360;
 const DEFAULT_VIEW_COLS: u16 = 100;
 const DEFAULT_VIEW_ROWS: u16 = 24;
 
 /// Run the interactive operator console on stdin, allowing live commands and simultaneous
-/// multi-client terminal screen viewing.
+/// multi-client real-time H.264 video viewing in the terminal.
 pub async fn run_console(
     registry: Arc<ClientRegistry>,
     streams: Arc<StreamHub>,
     screenshots_dir: PathBuf,
+    recordings_dir: PathBuf,
     command_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
 ) {
@@ -57,6 +60,7 @@ pub async fn run_console(
                             &streams,
                             &mut viewer,
                             &screenshots_dir,
+                            &recordings_dir,
                             command_timeout,
                         ).await {
                             viewer.detach().await;
@@ -65,7 +69,6 @@ pub async fn run_console(
                         }
                     }
                     Ok(None) => {
-                        // stdin closed (non-interactive mode); keep running until Ctrl+C.
                         if tokio::signal::ctrl_c().await.is_ok() {
                             println!("Shutting down server...");
                         }
@@ -86,12 +89,14 @@ pub async fn run_console(
 }
 
 /// Process a single console command line. Returns `true` when the server should shut down.
+#[allow(clippy::too_many_arguments)]
 async fn handle_console_command(
     input: &str,
     registry: &Arc<ClientRegistry>,
     streams: &Arc<StreamHub>,
     viewer: &mut TerminalViewer,
     screenshots_dir: &Path,
+    recordings_dir: &Path,
     command_timeout: Duration,
 ) -> bool {
     let parts: Vec<&str> = input.split_whitespace().collect();
@@ -253,47 +258,57 @@ async fn handle_console_command(
         }
         "stream" | "stream-start" => {
             let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
-                println!("Usage: stream <client_id> [fps=5] [max_width=640] [--no-view]");
+                println!(
+                    "Usage: stream <client_id> [fps=15] [WxH | width height] [--bitrate kbps] [--record] [--no-view]"
+                );
                 return false;
             };
-            let no_view = parts.contains(&"--no-view");
-            let numeric_args: Vec<&str> = parts
-                .iter()
-                .skip(2)
-                .copied()
-                .filter(|p| !p.starts_with("--"))
-                .collect();
-
-            let fps = match parse_fps(numeric_args.first().copied()) {
-                Ok(v) => v,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return false;
-                }
-            };
-            let max_width = match parse_width(numeric_args.get(1).copied(), DEFAULT_STREAM_WIDTH) {
-                Ok(v) => v,
+            let parsed = match parse_stream_args(
+                &parts[2..],
+                DEFAULT_STREAM_FPS,
+                DEFAULT_STREAM_WIDTH,
+                DEFAULT_STREAM_HEIGHT,
+            ) {
+                Ok(p) => p,
                 Err(msg) => {
                     eprintln!("{msg}");
                     return false;
                 }
             };
 
-            // Pre-subscribe so the viewer captures frame #1 immediately.
             let _ = streams.subscribe(session_id).await;
             match request_start_stream(
                 registry,
                 session_id,
-                fps,
-                Some(max_width),
-                Some(DEFAULT_STREAM_QUALITY),
-                None,
+                StartStreamParams {
+                    fps: parsed.fps,
+                    width: parsed.width,
+                    height: parsed.height,
+                    bitrate_kbps: parsed.bitrate_kbps,
+                    display: None,
+                },
                 command_timeout,
             )
             .await
             {
                 Ok(started) => {
-                    if !no_view {
+                    if parsed.record {
+                        let host = registry
+                            .get_info(session_id)
+                            .await
+                            .map(|c| c.hostname)
+                            .unwrap_or_else(|| "client".to_string());
+                        match streams
+                            .start_recording(session_id, recordings_dir, &host)
+                            .await
+                        {
+                            Ok(path) => {
+                                println!("Recording H.264 stream to {}", path.display())
+                            }
+                            Err(err) => eprintln!("Recording start warning: {err}"),
+                        }
+                    }
+                    if !parsed.no_view {
                         let mut ids = viewer.watching_sessions().to_vec();
                         if !ids.contains(&session_id) {
                             ids.push(session_id);
@@ -302,11 +317,14 @@ async fn handle_console_command(
                         attach_viewer_grid(registry, streams, viewer, &ids, cols, rows).await;
                     }
                     println!(
-                        "Started live screen stream #{} on client #{} ({} FPS, max_width={:?}). Active mosaic: {:?}",
+                        "Started live {} video stream #{} on client #{} ({}x{} @ {} FPS, backend={}). Active mosaic: {:?}",
+                        started.codec,
                         started.stream_id,
                         started.session_id,
+                        started.width,
+                        started.height,
                         started.fps,
-                        started.max_width,
+                        started.backend,
                         viewer.watching_sessions()
                     );
                 }
@@ -319,48 +337,37 @@ async fn handle_console_command(
                 println!("No clients currently connected.");
                 return false;
             }
-            let no_view = parts.contains(&"--no-view");
-            let numeric_args: Vec<&str> = parts
-                .iter()
-                .skip(1)
-                .copied()
-                .filter(|p| !p.starts_with("--"))
-                .collect();
-
-            let fps = match parse_fps(numeric_args.first().copied()) {
-                Ok(v) => v,
+            let parsed = match parse_stream_args(
+                &parts[1..],
+                DEFAULT_MULTI_STREAM_FPS,
+                DEFAULT_MULTI_STREAM_WIDTH,
+                DEFAULT_MULTI_STREAM_HEIGHT,
+            ) {
+                Ok(p) => p,
                 Err(msg) => {
                     eprintln!("{msg}");
                     return false;
                 }
             };
-            let max_width =
-                match parse_width(numeric_args.get(1).copied(), DEFAULT_MULTI_STREAM_WIDTH) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return false;
-                    }
-                };
 
             let mut handles = Vec::with_capacity(clients.len());
             for c in &clients {
                 let _ = streams.subscribe(c.session_id).await;
                 let reg = Arc::clone(registry);
                 let sid = c.session_id;
+                let host = c.hostname.clone();
+                let params = StartStreamParams {
+                    fps: parsed.fps,
+                    width: parsed.width,
+                    height: parsed.height,
+                    bitrate_kbps: parsed.bitrate_kbps,
+                    display: None,
+                };
                 handles.push(tokio::spawn(async move {
                     (
                         sid,
-                        request_start_stream(
-                            &reg,
-                            sid,
-                            fps,
-                            Some(max_width),
-                            Some(DEFAULT_STREAM_QUALITY),
-                            None,
-                            command_timeout,
-                        )
-                        .await,
+                        host,
+                        request_start_stream(&reg, sid, params, command_timeout).await,
                     )
                 }));
             }
@@ -368,19 +375,29 @@ async fn handle_console_command(
             let mut started_ids = Vec::new();
             for handle in handles {
                 match handle.await {
-                    Ok((sid, Ok(started))) => {
+                    Ok((sid, host, Ok(started))) => {
                         started_ids.push(sid);
+                        if parsed.record {
+                            let _ = streams
+                                .start_recording(sid, recordings_dir, &host)
+                                .await;
+                        }
                         println!(
-                            "  [OK] client #{sid}: stream #{} ({} FPS, width={:?})",
-                            started.stream_id, started.fps, started.max_width
+                            "  [OK] client #{sid}: {} stream #{} ({}x{} @ {} FPS, backend={})",
+                            started.codec,
+                            started.stream_id,
+                            started.width,
+                            started.height,
+                            started.fps,
+                            started.backend
                         );
                     }
-                    Ok((sid, Err(err))) => eprintln!("  [ERR] client #{sid}: {err}"),
+                    Ok((sid, _, Err(err))) => eprintln!("  [ERR] client #{sid}: {err}"),
                     Err(err) => eprintln!("  [ERR] start task failed: {err}"),
                 }
             }
 
-            if !no_view && !started_ids.is_empty() {
+            if !parsed.no_view && !started_ids.is_empty() {
                 started_ids.sort_unstable();
                 let (cols, rows) = viewer.viewport_size();
                 attach_viewer_grid(registry, streams, viewer, &started_ids, cols, rows).await;
@@ -408,7 +425,7 @@ async fn handle_console_command(
             match request_stop_stream(registry, session_id, command_timeout).await {
                 Ok(stopped) => {
                     println!(
-                        "Stopped stream {:?} on client #{} (total frames sent: {})",
+                        "Stopped stream {:?} on client #{} (chunks sent: {})",
                         stopped.stream_id, stopped.session_id, stopped.frames_sent
                     );
                 }
@@ -436,7 +453,7 @@ async fn handle_console_command(
                 match handle.await {
                     Ok((sid, Ok(stopped))) => {
                         println!(
-                            "  [OK] client #{sid}: stopped stream {:?} (frames={})",
+                            "  [OK] client #{sid}: stopped stream {:?} (chunks={})",
                             stopped.stream_id, stopped.frames_sent
                         );
                     }
@@ -445,9 +462,47 @@ async fn handle_console_command(
                 }
             }
         }
+        "record" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: record <client_id>");
+                return false;
+            };
+            let Some(info) = registry.get_info(session_id).await else {
+                eprintln!("Client #{session_id} is not connected.");
+                return false;
+            };
+            match streams
+                .start_recording(session_id, recordings_dir, &info.hostname)
+                .await
+            {
+                Ok(path) => {
+                    println!(
+                        "Recording H.264 video from client #{session_id} to {}",
+                        path.display()
+                    );
+                }
+                Err(err) => eprintln!("Record failed: {err}"),
+            }
+        }
+        "record-stop" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: record-stop <client_id>");
+                return false;
+            };
+            match streams.stop_recording(session_id).await {
+                Some(rec) => {
+                    println!(
+                        "Saved H.264 recording for client #{session_id}: {} ({:.1} KiB)",
+                        rec.path.display(),
+                        rec.bytes_written as f64 / 1024.0
+                    );
+                }
+                None => println!("No active recording for client #{session_id}."),
+            }
+        }
         "view" => {
-            let (cols, rows) = parse_size_flag(&parts)
-                .unwrap_or((DEFAULT_VIEW_COLS, DEFAULT_VIEW_ROWS));
+            let (cols, rows) =
+                parse_size_flag(&parts).unwrap_or((DEFAULT_VIEW_COLS, DEFAULT_VIEW_ROWS));
             let mut ids = Vec::new();
             let mut i = 1;
             while i < parts.len() {
@@ -482,13 +537,13 @@ async fn handle_console_command(
             }
             attach_viewer_grid(registry, streams, viewer, &valid_ids, cols, rows).await;
             println!(
-                "Attached multi-client viewer to {:?} ({cols}x{rows}).",
+                "Attached multi-client H.264 viewer to {:?} ({cols}x{rows}).",
                 valid_ids
             );
         }
         "view-all" => {
-            let (cols, rows) = parse_size_flag(&parts)
-                .unwrap_or((DEFAULT_VIEW_COLS, DEFAULT_VIEW_ROWS));
+            let (cols, rows) =
+                parse_size_flag(&parts).unwrap_or((DEFAULT_VIEW_COLS, DEFAULT_VIEW_ROWS));
             let active_streams = streams.list_active().await;
             let ids: Vec<u64> = if !active_streams.is_empty() {
                 active_streams.into_iter().map(|s| s.session_id).collect()
@@ -505,7 +560,10 @@ async fn handle_console_command(
                 return false;
             }
             attach_viewer_grid(registry, streams, viewer, &ids, cols, rows).await;
-            println!("Attached multi-client viewer to {:?} ({cols}x{rows}).", ids);
+            println!(
+                "Attached multi-client H.264 viewer to {:?} ({cols}x{rows}).",
+                ids
+            );
         }
         "view-add" => {
             let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
@@ -555,22 +613,28 @@ async fn handle_console_command(
         "streams" => {
             let active = streams.list_active().await;
             if active.is_empty() {
-                println!("No active incoming screen streams.");
+                println!("No active incoming video streams.");
             } else {
                 println!(
-                    "{:<8} {:<10} {:<10} {:<8} {:<12} {:<12} BACKEND",
-                    "CLIENT", "STREAM_ID", "FRAMES", "FPS", "RESOLUTION", "TRAFFIC"
+                    "{:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} RECORDING",
+                    "CLIENT", "STREAM_ID", "CHUNKS", "BITRATE", "RESOLUTION", "CODEC", "BACKEND"
                 );
                 for s in active {
+                    let rec_col = s
+                        .recording_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{:<8} {:<10} {:<10} {:<8.1} {:<12} {:<12} {}",
+                        "{:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} {}",
                         s.session_id,
                         s.stream_id,
-                        s.frames_received,
-                        s.measured_fps,
+                        s.chunks_received,
+                        format!("{:.0} kbps", s.measured_kbps),
                         format!("{}x{}", s.width, s.height),
-                        format!("{:.1} KiB", s.bytes_received as f64 / 1024.0),
-                        s.backend
+                        s.format,
+                        s.backend,
+                        rec_col
                     );
                 }
             }
@@ -585,6 +649,116 @@ async fn handle_console_command(
     }
 
     false
+}
+
+struct ParsedStreamArgs {
+    fps: u8,
+    width: u32,
+    height: u32,
+    bitrate_kbps: Option<u32>,
+    no_view: bool,
+    record: bool,
+}
+
+/// Parse flexible stream arguments supporting BOTH `WxH` (`1280x720`) AND `width height` (`1280 720`),
+/// plus `--bitrate <kbps>`, `--record`, and `--no-view`.
+fn parse_stream_args(
+    args: &[&str],
+    default_fps: u8,
+    default_w: u32,
+    default_h: u32,
+) -> Result<ParsedStreamArgs, String> {
+    let mut no_view = false;
+    let mut record = false;
+    let mut bitrate_kbps = None;
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--no-view" => no_view = true,
+            "--record" => record = true,
+            "--bitrate" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "Missing value after --bitrate".to_string())?;
+                bitrate_kbps = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| format!("Invalid --bitrate value: '{val}'"))?,
+                );
+                i += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("Unknown option: '{other}'"));
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+
+    let mut fps = default_fps;
+    let mut width = default_w;
+    let mut height = default_h;
+
+    let mut pos_idx = 0;
+    // Allow starting directly with WxH (e.g. `stream 1 1280x720`) OR `[fps] [WxH | width height]`.
+    if let Some(first) = positional.first() {
+        if let Some((w, h)) = parse_resolution_pair(first) {
+            width = w;
+            height = h;
+            pos_idx = 1;
+        } else {
+            fps = first
+                .parse::<u8>()
+                .map(|n| n.clamp(1, 60))
+                .map_err(|_| format!("Invalid FPS value: '{first}' (expected 1..60)"))?;
+            pos_idx = 1;
+        }
+    }
+
+    let rest = &positional[pos_idx..];
+    match rest {
+        [] => {}
+        [single] => {
+            if let Some((w, h)) = parse_resolution_pair(single) {
+                width = w;
+                height = h;
+            } else {
+                return Err(format!(
+                    "Expected resolution as WxH (e.g. 1280x720) or both width and height (e.g. 1280 720), got '{single}'"
+                ));
+            }
+        }
+        [w_raw, h_raw] => {
+            width = w_raw
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid width value: '{w_raw}'"))?;
+            height = h_raw
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid height value: '{h_raw}'"))?;
+        }
+        _ => {
+            return Err("Too many positional arguments. Expected: [fps] [WxH | width height]".into());
+        }
+    }
+
+    if width < 64 || height < 64 {
+        return Err("Resolution width and height must be at least 64 pixels".to_string());
+    }
+
+    Ok(ParsedStreamArgs {
+        fps,
+        width,
+        height,
+        bitrate_kbps,
+        no_view,
+        record,
+    })
+}
+
+fn parse_resolution_pair(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
 }
 
 async fn attach_viewer_grid(
@@ -602,34 +776,14 @@ async fn attach_viewer_grid(
             .await
             .map(|info| info.hostname)
             .unwrap_or_else(|| "client".to_string());
-        let rx = streams.subscribe(sid).await;
+        let sub = streams.subscribe(sid).await;
         targets.push(WatchTarget {
             session_id: sid,
             label,
-            rx,
+            sub,
         });
     }
     viewer.set_sessions(targets, cols, rows).await;
-}
-
-fn parse_fps(raw: Option<&str>) -> Result<u8, String> {
-    match raw {
-        Some(v) => v
-            .parse::<u8>()
-            .map(|n| n.clamp(1, 30))
-            .map_err(|_| format!("Invalid FPS value: '{v}' (expected 1..30)")),
-        None => Ok(DEFAULT_STREAM_FPS),
-    }
-}
-
-fn parse_width(raw: Option<&str>, default: u32) -> Result<u32, String> {
-    match raw {
-        Some(v) => v
-            .parse::<u32>()
-            .map(|n| n.max(64))
-            .map_err(|_| format!("Invalid max_width value: '{v}'")),
-        None => Ok(default),
-    }
 }
 
 fn parse_size_flag(parts: &[&str]) -> Option<(u16, u16)> {
@@ -657,18 +811,38 @@ fn truncate(s: &str, max_len: usize) -> String {
 
 fn print_help() {
     println!("Available server commands:");
-    println!("  list                                  - list all connected clients");
-    println!("  ping <id> | ping-all                  - measure RTT for one or all clients");
-    println!("  screenshot <id> [display]             - capture single PNG screenshot (aliases: shot, ss)");
-    println!("  screenshot-all                        - request screenshots from all connected clients");
-    println!("  stream <id> [fps] [width] [--no-view] - start stream on client & add to live terminal grid");
-    println!("  stream-all [fps] [width] [--no-view]  - start streams on ALL clients & open multi-client grid");
-    println!("  stream-stop <id> | stream-stop-all    - stop stream on one or all clients");
-    println!("  view <id1> [id2 ...] [--size WxH]     - view multiple clients simultaneously in mosaic grid");
-    println!("  view-all [--size WxH]                 - view all streaming/connected clients in mosaic grid");
-    println!("  view-add <id> | view-remove <id>      - dynamically add/remove a client tile in the grid");
-    println!("  view-stop                             - hide live terminal grid (keep streams running)");
-    println!("  streams                               - list active incoming screen streams");
-    println!("  help                                  - show this help");
-    println!("  quit / exit                           - stop server");
+    println!("  list                                                - list all connected clients");
+    println!("  ping <id> | ping-all                                - measure RTT for one or all clients");
+    println!("  screenshot <id> [display] | screenshot-all          - capture single PNG screenshot(s)");
+    println!("  stream <id> [fps] [WxH | W H] [--bitrate K] [--record] [--no-view]");
+    println!("                                                      - start live H.264 video stream & add to terminal grid");
+    println!("  stream-all [fps] [WxH | W H] [--bitrate K] [--record] [--no-view]");
+    println!("                                                      - start live H.264 streams on ALL clients");
+    println!("  stream-stop <id> | stream-stop-all                  - stop video stream on one or all clients");
+    println!("  record <id> | record-stop <id>                      - save live H.264 stream to recordings/*.h264");
+    println!("  view <id1> [id2 ...] [--size COLSxROWS]             - view multiple clients simultaneously in mosaic grid");
+    println!("  view-all [--size COLSxROWS]                         - view all streaming/connected clients in mosaic grid");
+    println!("  view-add <id> | view-remove <id> | view-stop        - manage tiles or hide terminal grid");
+    println!("  streams                                             - list active incoming H.264 video streams");
+    println!("  help                                                - show this help");
+    println!("  quit / exit                                         - stop server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_both_wxh_and_separate_width_height_stream_args() {
+        let a = parse_stream_args(&["15", "1280x720"], 10, 640, 360).unwrap();
+        assert_eq!((a.fps, a.width, a.height), (15, 1280, 720));
+
+        let b = parse_stream_args(&["20", "800", "600", "--bitrate", "1800", "--record"], 10, 640, 360).unwrap();
+        assert_eq!((b.fps, b.width, b.height, b.bitrate_kbps, b.record), (20, 800, 600, Some(1800), true));
+
+        let c = parse_stream_args(&["1920x1080", "--no-view"], 15, 1280, 720).unwrap();
+        assert_eq!((c.fps, c.width, c.height, c.no_view), (15, 1920, 1080, true));
+
+        assert!(parse_stream_args(&["15", "1280"], 15, 640, 360).is_err());
+    }
 }

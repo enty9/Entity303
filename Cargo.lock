@@ -298,6 +298,7 @@ dependencies = [
  "clap",
  "gethostname",
  "image",
+ "libc",
  "rcgen",
  "rustls",
  "rustls-pki-types",

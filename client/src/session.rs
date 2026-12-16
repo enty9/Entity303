@@ -15,7 +15,7 @@ use crate::tls;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_QUEUE_CAPACITY: usize = 32;
-const STREAM_QUEUE_CAPACITY: usize = 2;
+const STREAM_QUEUE_CAPACITY: usize = 64;
 
 /// Runtime configuration for the encrypted client session.
 #[derive(Debug, Clone)]

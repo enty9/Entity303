@@ -42,13 +42,26 @@ pub struct PingReply {
     pub client_timestamp_ms: i64,
 }
 
-/// Summary returned after starting a live screen stream on a client.
+/// Summary returned after starting a live H.264 screen video stream on a client.
 #[derive(Debug, Clone)]
 pub struct StartedStream {
     pub session_id: u64,
     pub stream_id: u64,
     pub fps: u8,
-    pub max_width: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub backend: String,
+}
+
+/// Parameters for starting a live screen video stream.
+#[derive(Debug, Clone, Copy)]
+pub struct StartStreamParams {
+    pub fps: u8,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: Option<u32>,
+    pub display: Option<usize>,
 }
 
 /// Summary returned after stopping a live screen stream on a client.
@@ -216,24 +229,22 @@ pub async fn request_screenshot(
     }
 }
 
-/// Instruct a client to start continuously streaming its screen over the encrypted channel.
+/// Instruct a client to start continuously streaming real H.264 screen video over TLS.
 pub async fn request_start_stream(
     registry: &ClientRegistry,
     session_id: u64,
-    fps: u8,
-    max_width: Option<u32>,
-    quality: Option<u8>,
-    display: Option<usize>,
+    params: StartStreamParams,
     timeout: Duration,
 ) -> Result<StartedStream> {
     let outcome = registry
         .send_command(
             session_id,
             CommandKind::StartStream {
-                fps,
-                max_width,
-                quality,
-                display,
+                fps: params.fps,
+                width: params.width,
+                height: params.height,
+                bitrate_kbps: params.bitrate_kbps,
+                display: params.display,
             },
             timeout,
         )
@@ -243,12 +254,18 @@ pub async fn request_start_stream(
         CommandResult::StreamStarted {
             stream_id,
             fps,
-            max_width,
+            width,
+            height,
+            codec,
+            backend,
         } => Ok(StartedStream {
             session_id,
             stream_id,
             fps,
-            max_width,
+            width,
+            height,
+            codec,
+            backend,
         }),
         CommandResult::Error { message } => Err(anyhow!(
             "client #{session_id} failed to start stream: {message}"

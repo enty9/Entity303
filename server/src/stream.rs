@@ -1,10 +1,18 @@
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::{watch, RwLock};
+use anyhow::{anyhow, Context, Result};
+use chrono::Local;
+use tokio::sync::{broadcast, RwLock};
 
-/// Single decoded-header video frame received from a streaming client over TLS.
+const BROADCAST_CAPACITY: usize = 128;
+const MAX_GOP_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Single encoded video chunk (H.264 Annex-B) or image frame received from a streaming client.
 #[derive(Debug, Clone)]
 pub struct IncomingStreamFrame {
     pub session_id: u64,
@@ -19,10 +27,10 @@ pub struct IncomingStreamFrame {
     pub received_at: Instant,
 }
 
-/// Latest state broadcast to live terminal viewers or programmatic subscribers.
+/// Live video event delivered to subscribed terminal viewers or programmatic consumers.
 #[derive(Debug, Clone)]
-pub enum StreamState {
-    Active(Arc<IncomingStreamFrame>),
+pub enum StreamEvent {
+    Chunk(Arc<IncomingStreamFrame>),
     Ended {
         stream_id: u64,
         frames_sent: u64,
@@ -30,69 +38,106 @@ pub enum StreamState {
     },
 }
 
-/// Live metrics for an active incoming screen stream.
+/// Subscription handle containing the latest keyframe/GOP bootstrap chunks plus the live channel.
+pub struct StreamSubscription {
+    pub bootstrap: Vec<Arc<IncomingStreamFrame>>,
+    pub rx: broadcast::Receiver<StreamEvent>,
+}
+
+/// Live metrics for an active incoming screen video stream.
 #[derive(Debug, Clone)]
 pub struct StreamSummary {
     pub session_id: u64,
     pub stream_id: u64,
-    pub frames_received: u64,
+    pub chunks_received: u64,
     pub bytes_received: u64,
     pub width: u32,
     pub height: u32,
     pub format: String,
     pub backend: String,
-    pub measured_fps: f64,
+    pub measured_kbps: f64,
+    pub recording_path: Option<PathBuf>,
+}
+
+/// Completed video recording summary returned when recording stops.
+#[derive(Debug, Clone)]
+pub struct RecordingInfo {
+    pub path: PathBuf,
+    pub bytes_written: u64,
+}
+
+struct ActiveRecorder {
+    path: PathBuf,
+    file: File,
+    bytes_written: u64,
 }
 
 struct ClientStreamEntry {
-    tx: watch::Sender<Option<StreamState>>,
+    tx: broadcast::Sender<StreamEvent>,
     active_stream_id: Option<u64>,
     last_ended_stream_id: u64,
     started_at: Instant,
-    frames_received: u64,
+    chunks_received: u64,
     bytes_received: u64,
     width: u32,
     height: u32,
     format: String,
     backend: String,
+    latest_gop: Vec<Arc<IncomingStreamFrame>>,
+    latest_gop_bytes: usize,
+    recorder: Option<ActiveRecorder>,
 }
 
 impl ClientStreamEntry {
     fn new() -> Self {
-        let (tx, _rx) = watch::channel(None);
+        let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             tx,
             active_stream_id: None,
             last_ended_stream_id: 0,
             started_at: Instant::now(),
-            frames_received: 0,
+            chunks_received: 0,
             bytes_received: 0,
             width: 0,
             height: 0,
             format: String::new(),
             backend: String::new(),
+            latest_gop: Vec::new(),
+            latest_gop_bytes: 0,
+            recorder: None,
         }
     }
 
     fn summary(&self, session_id: u64) -> Option<StreamSummary> {
         let stream_id = self.active_stream_id?;
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
+        let measured_kbps = (self.bytes_received as f64 * 8.0) / (elapsed * 1000.0);
         Some(StreamSummary {
             session_id,
             stream_id,
-            frames_received: self.frames_received,
+            chunks_received: self.chunks_received,
             bytes_received: self.bytes_received,
             width: self.width,
             height: self.height,
             format: self.format.clone(),
             backend: self.backend.clone(),
-            measured_fps: self.frames_received as f64 / elapsed,
+            measured_kbps,
+            recording_path: self.recorder.as_ref().map(|r| r.path.clone()),
+        })
+    }
+
+    fn close_recorder(&mut self) -> Option<RecordingInfo> {
+        let mut rec = self.recorder.take()?;
+        let _ = rec.file.flush();
+        Some(RecordingInfo {
+            path: rec.path,
+            bytes_written: rec.bytes_written,
         })
     }
 }
 
-/// Central broker distributing incoming live screen stream frames to viewers with latest-frame
-/// semantics (no unbounded frame queues).
+/// Central broker distributing incoming live H.264 video chunks to terminal viewers (with GOP
+/// bootstrap caching for instant late-join decoding) and optional `.h264` disk recorders.
 #[derive(Default)]
 pub struct StreamHub {
     entries: RwLock<HashMap<u64, ClientStreamEntry>>,
@@ -105,16 +150,22 @@ impl StreamHub {
         }
     }
 
-    /// Subscribe to the latest stream frames for `session_id`.
-    /// Can be called before `StartStream` so the viewer never misses the initial frames.
-    pub async fn subscribe(&self, session_id: u64) -> watch::Receiver<Option<StreamState>> {
+    /// Subscribe to the live video stream for `session_id`, receiving the cached latest GOP
+    /// bootstrap chunks immediately followed by live chunks.
+    pub async fn subscribe(&self, session_id: u64) -> StreamSubscription {
         let mut map = self.entries.write().await;
         let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
-        entry.tx.subscribe()
+        let bootstrap = if entry.active_stream_id.is_some() {
+            entry.latest_gop.clone()
+        } else {
+            Vec::new()
+        };
+        let rx = entry.tx.subscribe();
+        StreamSubscription { bootstrap, rx }
     }
 
     /// Publish a freshly received `StreamFrame` from `frame.session_id`.
-    /// Late in-flight frames belonging to an already-ended stream are safely ignored.
+    /// Late in-flight chunks belonging to an already-ended stream are safely ignored.
     pub async fn publish_frame(&self, frame: IncomingStreamFrame) {
         let mut map = self.entries.write().await;
         let entry = map
@@ -128,20 +179,120 @@ impl StreamHub {
         if entry.active_stream_id != Some(frame.stream_id) {
             entry.active_stream_id = Some(frame.stream_id);
             entry.started_at = frame.received_at;
-            entry.frames_received = 0;
+            entry.chunks_received = 0;
             entry.bytes_received = 0;
+            entry.latest_gop.clear();
+            entry.latest_gop_bytes = 0;
         }
 
-        entry.frames_received += 1;
+        entry.chunks_received += 1;
         entry.bytes_received += frame.payload.len() as u64;
         entry.width = frame.width;
         entry.height = frame.height;
         entry.format.clone_from(&frame.format);
         entry.backend.clone_from(&frame.backend);
 
-        entry
-            .tx
-            .send_replace(Some(StreamState::Active(Arc::new(frame))));
+        // Write to active disk recording if enabled.
+        if let Some(rec) = entry.recorder.as_mut() {
+            if rec.file.write_all(&frame.payload).is_ok() {
+                rec.bytes_written += frame.payload.len() as u64;
+            }
+        }
+
+        let arc_frame = Arc::new(frame);
+
+        // Update GOP bootstrap cache for H.264 Annex-B so late-joining viewers lock on fast.
+        if arc_frame.format == "h264" {
+            if let Some(sps_offset) = find_h264_sps_offset(&arc_frame.payload) {
+                entry.latest_gop.clear();
+                entry.latest_gop_bytes = 0;
+                let trimmed = if sps_offset == 0 {
+                    Arc::clone(&arc_frame)
+                } else {
+                    let mut cloned = (*arc_frame).clone();
+                    cloned.payload = cloned.payload[sps_offset..].to_vec();
+                    Arc::new(cloned)
+                };
+                entry.latest_gop_bytes = trimmed.payload.len();
+                entry.latest_gop.push(trimmed);
+            } else if !entry.latest_gop.is_empty()
+                && entry.latest_gop_bytes + arc_frame.payload.len() <= MAX_GOP_CACHE_BYTES
+            {
+                entry.latest_gop_bytes += arc_frame.payload.len();
+                entry.latest_gop.push(Arc::clone(&arc_frame));
+            }
+        } else {
+            // For single-image formats (JPEG/PNG), keep only the latest frame.
+            entry.latest_gop.clear();
+            entry.latest_gop_bytes = arc_frame.payload.len();
+            entry.latest_gop.push(Arc::clone(&arc_frame));
+        }
+
+        let _ = entry.tx.send(StreamEvent::Chunk(arc_frame));
+    }
+
+    /// Start recording the incoming H.264 video stream of `session_id` to `recordings_dir`.
+    pub async fn start_recording(
+        &self,
+        session_id: u64,
+        recordings_dir: &Path,
+        hostname: &str,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(recordings_dir).with_context(|| {
+            format!(
+                "failed to create recordings directory {}",
+                recordings_dir.display()
+            )
+        })?;
+
+        let safe_host: String = hostname
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(40)
+            .collect();
+        let safe_host = if safe_host.is_empty() {
+            "client".to_string()
+        } else {
+            safe_host
+        };
+
+        let timestamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
+        let path = recordings_dir.join(format!(
+            "video-client-{session_id}-{safe_host}-{timestamp}.h264"
+        ));
+
+        let mut file = File::create(&path)
+            .with_context(|| format!("failed to create recording file {}", path.display()))?;
+
+        let mut map = self.entries.write().await;
+        let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
+        if entry.recorder.is_some() {
+            return Err(anyhow!(
+                "recording is already active for client #{session_id}"
+            ));
+        }
+
+        let mut bytes_written = 0u64;
+        if entry.active_stream_id.is_some() && entry.format == "h264" {
+            for chunk in &entry.latest_gop {
+                file.write_all(&chunk.payload)?;
+                bytes_written += chunk.payload.len() as u64;
+            }
+        }
+
+        entry.recorder = Some(ActiveRecorder {
+            path: path.clone(),
+            file,
+            bytes_written,
+        });
+
+        Ok(path)
+    }
+
+    /// Stop an active video recording for `session_id` and flush the `.h264` file.
+    pub async fn stop_recording(&self, session_id: u64) -> Option<RecordingInfo> {
+        let mut map = self.entries.write().await;
+        map.get_mut(&session_id)?.close_recorder()
     }
 
     /// Notify subscribers that a client's active stream ended cleanly or due to an error.
@@ -157,24 +308,28 @@ impl StreamHub {
         entry.last_ended_stream_id = entry.last_ended_stream_id.max(stream_id);
         if entry.active_stream_id == Some(stream_id) {
             entry.active_stream_id = None;
+            entry.latest_gop.clear();
+            entry.latest_gop_bytes = 0;
+            let _ = entry.close_recorder();
         }
-        entry.tx.send_replace(Some(StreamState::Ended {
+        let _ = entry.tx.send(StreamEvent::Ended {
             stream_id,
             frames_sent,
             reason,
-        }));
+        });
     }
 
-    /// Clean up stream state when a client disconnects.
+    /// Clean up stream state and flush any active recording when a client disconnects.
     pub async fn client_disconnected(&self, session_id: u64) {
         let mut map = self.entries.write().await;
-        if let Some(entry) = map.remove(&session_id) {
+        if let Some(mut entry) = map.remove(&session_id) {
             let stream_id = entry.active_stream_id.unwrap_or(0);
-            entry.tx.send_replace(Some(StreamState::Ended {
+            let _ = entry.close_recorder();
+            let _ = entry.tx.send(StreamEvent::Ended {
                 stream_id,
-                frames_sent: entry.frames_received,
+                frames_sent: entry.chunks_received,
                 reason: "client disconnected".to_string(),
-            }));
+            });
         }
     }
 
@@ -187,5 +342,46 @@ impl StreamHub {
             .collect();
         list.sort_by_key(|s| s.session_id);
         list
+    }
+}
+
+/// Locate the start of an H.264 Annex-B SPS NAL unit (`00 00 00 01 67` or `00 00 01 67`).
+pub fn find_h264_sps_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 {
+            if bytes[i + 2] == 1 && i + 3 < bytes.len() && (bytes[i + 3] & 0x1F) == 7 {
+                return Some(i);
+            }
+            if i + 4 < bytes.len()
+                && bytes[i + 2] == 0
+                && bytes[i + 3] == 1
+                && (bytes[i + 4] & 0x1F) == 7
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_h264_annexb_sps_start_codes() {
+        let data = [0x11, 0x22, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00];
+        assert_eq!(find_h264_sps_offset(&data), Some(2));
+
+        let short = [0x00, 0x00, 0x01, 0x27, 0x42];
+        assert_eq!(find_h264_sps_offset(&short), Some(0));
+
+        let no_sps = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A];
+        assert_eq!(find_h264_sps_offset(&no_sps), None);
     }
 }

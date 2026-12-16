@@ -6,23 +6,33 @@ use tracing::{debug, warn};
 
 use crate::protocol::{CommandKind, CommandResult, Frame};
 use crate::screenshot::ScreenCapturer;
-use crate::stream::{StreamManager, StreamParams};
+use crate::stream::StreamManager;
+use crate::video::{SystemVideoSource, VideoConfig, VideoSource};
 
 /// Dispatches incoming server commands to concrete client handlers.
 pub struct CommandExecutor {
     capturer: Arc<dyn ScreenCapturer>,
+    video_source: Arc<dyn VideoSource>,
     streams: Arc<StreamManager>,
 }
 
 impl CommandExecutor {
     pub fn new(capturer: Arc<dyn ScreenCapturer>) -> Self {
+        Self::with_video(capturer, Arc::new(SystemVideoSource::new()))
+    }
+
+    pub fn with_video(
+        capturer: Arc<dyn ScreenCapturer>,
+        video_source: Arc<dyn VideoSource>,
+    ) -> Self {
         Self {
             capturer,
+            video_source,
             streams: Arc::new(StreamManager::new()),
         }
     }
 
-    /// Stop any running stream (e.g. when the TLS connection closes or client shuts down).
+    /// Stop any running video stream (e.g. when the TLS connection closes or client shuts down).
     pub async fn stop_active_streams(&self) {
         let _ = self.streams.stop("session closed").await;
     }
@@ -72,32 +82,44 @@ impl CommandExecutor {
             }
             CommandKind::StartStream {
                 fps,
-                max_width,
-                quality,
-                display,
+                width,
+                height,
+                bitrate_kbps,
+                display: display_idx,
             } => {
-                let (stream_id, effective_fps, effective_width) = self
+                let config =
+                    VideoConfig::normalized(fps, width, height, bitrate_kbps, display_idx);
+                match self
                     .streams
                     .start(
-                        Arc::clone(&self.capturer),
+                        Arc::clone(&self.video_source),
                         stream_tx.clone(),
                         control_tx.clone(),
-                        StreamParams {
-                            fps,
-                            max_width,
-                            quality,
-                            display,
-                        },
+                        config,
                     )
-                    .await;
-                (
-                    CommandResult::StreamStarted {
-                        stream_id,
-                        fps: effective_fps,
-                        max_width: effective_width,
-                    },
-                    Vec::new(),
-                )
+                    .await
+                {
+                    Ok(started) => (
+                        CommandResult::StreamStarted {
+                            stream_id: started.stream_id,
+                            fps: started.fps,
+                            width: started.width,
+                            height: started.height,
+                            codec: started.codec,
+                            backend: started.backend,
+                        },
+                        Vec::new(),
+                    ),
+                    Err(err) => {
+                        warn!(error = %err, "failed to start live video stream");
+                        (
+                            CommandResult::Error {
+                                message: err.to_string(),
+                            },
+                            Vec::new(),
+                        )
+                    }
+                }
             }
             CommandKind::StopStream => {
                 let (stream_id, frames_sent) = self.streams.stop("stopped by server").await;
