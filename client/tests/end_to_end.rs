@@ -16,7 +16,9 @@ use server::handler::{
 use server::registry::ClientRegistry;
 use server::stream::StreamState;
 use server::tls::build_tls_acceptor;
-use server::viewer::render_halfblock_ansi;
+use server::viewer::{
+    compose_grid_frame, grid_layout, render_halfblock_ansi, render_halfblock_lines, TileSnapshot,
+};
 
 async fn wait_for_client(registry: &ClientRegistry) -> u64 {
     for _ in 0..100 {
@@ -494,5 +496,201 @@ async fn stream_ends_cleanly_when_client_disconnects() {
     assert!(streams.list_active().await.is_empty());
 
     let _ = srv_shutdown_tx.send(true);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
+    let certs_dir = tempfile::tempdir().unwrap();
+    let shots_dir = tempfile::tempdir().unwrap();
+
+    let bundle = generate_bundle(certs_dir.path(), &[], 7).unwrap();
+    let acceptor =
+        build_tls_acceptor(&bundle.server_cert, &bundle.server_key, Some(&bundle.ca_cert)).unwrap();
+    let connector = build_tls_connector(
+        &bundle.ca_cert,
+        Some((&bundle.client_cert, &bundle.client_key)),
+    )
+    .unwrap();
+
+    let cmd_server =
+        CommandServer::bind("127.0.0.1:0", acceptor, shots_dir.path().to_path_buf())
+            .await
+            .unwrap();
+    let addr = cmd_server.local_addr().unwrap();
+    let registry = cmd_server.registry();
+    let streams = cmd_server.streams();
+
+    let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
+
+    // Spawn 3 independent clients connecting simultaneously to the same TLS 1.3 server.
+    let specs = [
+        ("client-alpha", "pc-alpha", 320u32, 180u32),
+        ("client-beta", "pc-beta", 240u32, 135u32),
+        ("client-gamma", "pc-gamma", 160u32, 90u32),
+    ];
+
+    let mut client_shutdowns = Vec::new();
+    let mut client_tasks = Vec::new();
+    for (cid, host, w, h) in specs {
+        let exec = Arc::new(CommandExecutor::new(Arc::new(MockCapturer {
+            width: w,
+            height: h,
+        })));
+        let cfg = SessionConfig {
+            server_addr: addr.to_string(),
+            server_name: "localhost".to_string(),
+            client_id: cid.to_string(),
+            hostname: host.to_string(),
+            reconnect_delay: Duration::from_millis(100),
+            max_reconnect_delay: Duration::from_secs(1),
+        };
+        let (tx, rx) = watch::channel(false);
+        let conn = connector.clone();
+        client_shutdowns.push(tx);
+        client_tasks.push(tokio::spawn(async move {
+            run_with_reconnect(cfg, conn, exec, rx).await
+        }));
+    }
+
+    // Wait until all 3 clients are registered on the server.
+    let mut connected = Vec::new();
+    for _ in 0..100 {
+        connected = registry.list().await;
+        if connected.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(connected.len(), 3, "expected all 3 clients to connect");
+
+    // Subscribe and start live streaming on all 3 clients concurrently.
+    let mut receivers = Vec::new();
+    for c in &connected {
+        let rx = streams.subscribe(c.session_id).await;
+        let started = request_start_stream(
+            &registry,
+            c.session_id,
+            10,
+            Some(160),
+            Some(70),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.fps, 10);
+        receivers.push((c.session_id, c.hostname.clone(), rx));
+    }
+
+    // Receive live video frames from ALL 3 clients simultaneously and stitch them into a 2x2 mosaic.
+    let mut tiles = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for (sid, host, rx) in &mut receivers {
+        let frame = loop {
+            if let Some(StreamState::Active(f)) = rx.borrow().clone() {
+                break f;
+            }
+            tokio::time::timeout_at(deadline, rx.changed())
+                .await
+                .expect("timed out waiting for multi-client stream frame")
+                .unwrap();
+        };
+        assert_eq!(frame.format, "jpeg");
+        let lines = render_halfblock_lines(&frame.payload, 36, 8).unwrap();
+        assert_eq!(lines.len(), 8);
+        tiles.push(TileSnapshot {
+            header: format!("#{sid} {host} | {}x{}", frame.width, frame.height),
+            is_live: true,
+            lines,
+        });
+    }
+
+    let (gc, gr) = grid_layout(tiles.len());
+    assert_eq!((gc, gr), (2, 2));
+    let mosaic = compose_grid_frame("[MULTI-VIEW]", &tiles, gc, gr, 36, 8);
+    assert!(mosaic.contains("pc-alpha"));
+    assert!(mosaic.contains("pc-beta"));
+    assert!(mosaic.contains("pc-gamma"));
+    assert!(mosaic.contains("│"));
+    assert!(mosaic.contains("─┼─"));
+
+    assert_eq!(streams.list_active().await.len(), 3);
+
+    // Send parallel Ping to all 3 clients and Screenshot to one specific client while all 3 stream.
+    for c in &connected {
+        let pong = request_ping(&registry, c.session_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(pong.session_id, c.session_id);
+    }
+
+    let beta = connected
+        .iter()
+        .find(|c| c.hostname == "pc-beta")
+        .expect("pc-beta connected");
+    let shot = request_screenshot(
+        &registry,
+        shots_dir.path(),
+        beta.session_id,
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shot.width, 240);
+    assert_eq!(shot.height, 135);
+    assert!(shot.path.exists());
+
+    // Stop streaming on client #1 only; verify the other 2 clients continue streaming live frames.
+    let first_id = receivers[0].0;
+    let stopped = request_stop_stream(&registry, first_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(stopped.stream_id.is_some());
+
+    // Wait briefly for StreamEnded on first client.
+    let end_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if matches!(receivers[0].2.borrow().clone(), Some(StreamState::Ended { .. })) {
+            break;
+        }
+        tokio::time::timeout_at(end_deadline, receivers[0].2.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    assert_eq!(streams.list_active().await.len(), 2);
+
+    // Confirm client #2 keeps sending new frames after client #1 stopped.
+    let prev_seq = match receivers[1].2.borrow_and_update().clone() {
+        Some(StreamState::Active(f)) => f.sequence,
+        other => panic!("expected active stream on client #2, got {other:?}"),
+    };
+    tokio::time::timeout(Duration::from_secs(3), receivers[1].2.changed())
+        .await
+        .expect("client #2 should keep streaming")
+        .unwrap();
+    let next_seq = match receivers[1].2.borrow_and_update().clone() {
+        Some(StreamState::Active(f)) => f.sequence,
+        other => panic!("expected active frame on client #2, got {other:?}"),
+    };
+    assert!(next_seq > prev_seq);
+
+    // Stop remaining streams and shut down cleanly.
+    for (sid, _, _) in receivers.iter().skip(1) {
+        let _ = request_stop_stream(&registry, *sid, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+    for tx in client_shutdowns {
+        let _ = tx.send(true);
+    }
+    let _ = srv_shutdown_tx.send(true);
+    for t in client_tasks {
+        t.await.unwrap().unwrap();
+    }
     server_task.await.unwrap().unwrap();
 }
