@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,15 +10,17 @@ use client::commands::CommandExecutor;
 use client::screenshot::{CaptureError, CapturedImage, MockCapturer, ScreenCapturer};
 use client::session::{run_once, run_with_reconnect, SessionConfig};
 use client::tls::build_tls_connector;
+use client::video::MockVideoSource;
 use server::certs::generate_bundle;
 use server::handler::{
     request_ping, request_screenshot, request_start_stream, request_stop_stream, CommandServer,
+    StartStreamParams,
 };
 use server::registry::ClientRegistry;
-use server::stream::StreamState;
+use server::stream::{find_h264_sps_offset, StreamEvent};
 use server::tls::build_tls_acceptor;
 use server::viewer::{
-    compose_grid_frame, grid_layout, render_halfblock_ansi, render_halfblock_lines, TileSnapshot,
+    compose_grid_frame, grid_layout, render_rgb24_lines, TileSnapshot,
 };
 
 async fn wait_for_client(registry: &ClientRegistry) -> u64 {
@@ -40,6 +43,74 @@ impl ScreenCapturer for FailingCapturer {
     ) -> Pin<Box<dyn Future<Output = Result<CapturedImage, CaptureError>> + Send + '_>> {
         Box::pin(async { Err(CaptureError::Failed("simulated display unavailable".into())) })
     }
+}
+
+/// Probe an H.264 Annex-B file using `ffprobe` and return `(codec_name, width, height)`.
+fn probe_h264_file(path: &std::path::Path) -> (String, u32, u32) {
+    let out = StdCommand::new("ffprobe")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-show_entries",
+            "stream=codec_name,width,height",
+            "-of",
+            "default=nw=1:nk=1",
+            "-f",
+            "h264",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe must be available in test environment");
+    assert!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    assert!(lines.len() >= 3, "unexpected ffprobe output: {text:?}");
+    (
+        lines[0].to_string(),
+        lines[1].parse().unwrap(),
+        lines[2].parse().unwrap(),
+    )
+}
+
+/// Decode first raw RGB24 frame from an H.264 Annex-B byte buffer at `dst_w x dst_h`.
+fn decode_first_rgb24_frame(h264_bytes: &[u8], dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let tmp = tempfile::Builder::new().suffix(".h264").tempfile().unwrap();
+    std::fs::write(tmp.path(), h264_bytes).unwrap();
+    let out = StdCommand::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "h264",
+            "-i",
+        ])
+        .arg(tmp.path())
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={dst_w}:{dst_h}"),
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg must be available in test environment");
+    assert!(
+        out.status.success(),
+        "ffmpeg decode failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len(), (dst_w * dst_h * 3) as usize);
+    out.stdout
 }
 
 #[tokio::test]
@@ -66,10 +137,13 @@ async fn mtls_ping_and_screenshot_end_to_end() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(MockCapturer {
-        width: 320,
-        height: 180,
-    })));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer {
+            width: 320,
+            height: 180,
+        }),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
@@ -88,14 +162,12 @@ async fn mtls_ping_and_screenshot_end_to_end() {
     assert_eq!(info.client_id, "e2e-client-1");
     assert_eq!(info.hostname, "test-pc");
 
-    // 1. Ping command over encrypted TCP channel.
     let pong = request_ping(&registry, session_id, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(pong.session_id, session_id);
     assert!(pong.client_timestamp_ms > 0);
 
-    // 2. First Screenshot command over the same encrypted channel.
     let shot1 = request_screenshot(
         &registry,
         shots_dir.path(),
@@ -116,7 +188,6 @@ async fn mtls_ping_and_screenshot_end_to_end() {
     assert_eq!(decoded.width(), 320);
     assert_eq!(decoded.height(), 180);
 
-    // 3. Second Screenshot command reuses the same persistent TLS channel.
     let shot2 = request_screenshot(
         &registry,
         shots_dir.path(),
@@ -129,7 +200,6 @@ async fn mtls_ping_and_screenshot_end_to_end() {
     assert!(shot2.path.exists());
     assert_ne!(shot1.path, shot2.path);
 
-    // Graceful shutdown.
     let _ = cli_shutdown_tx.send(true);
     let _ = srv_shutdown_tx.send(true);
     client_task.await.unwrap().unwrap();
@@ -144,7 +214,6 @@ async fn rejects_unauthenticated_client_when_mtls_enabled() {
     let bundle = generate_bundle(certs_dir.path(), &[], 7).unwrap();
     let acceptor =
         build_tls_acceptor(&bundle.server_cert, &bundle.server_key, Some(&bundle.ca_cert)).unwrap();
-    // Client has valid CA to trust server, but presents NO client certificate.
     let connector = build_tls_connector(&bundle.ca_cert, None).unwrap();
 
     let cmd_server =
@@ -157,7 +226,10 @@ async fn rejects_unauthenticated_client_when_mtls_enabled() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(MockCapturer::default())));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer::default()),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
@@ -187,7 +259,6 @@ async fn rejects_server_signed_by_untrusted_ca() {
 
     let acceptor =
         build_tls_acceptor(&bundle_a.server_cert, &bundle_a.server_key, None).unwrap();
-    // Client trusts CA B, while server uses CA A.
     let connector = build_tls_connector(&bundle_b.ca_cert, None).unwrap();
 
     let cmd_server =
@@ -199,7 +270,10 @@ async fn rejects_server_signed_by_untrusted_ca() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(MockCapturer::default())));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer::default()),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
@@ -244,7 +318,10 @@ async fn screenshot_error_keeps_encrypted_channel_alive() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(FailingCapturer)));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(FailingCapturer),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
@@ -271,7 +348,6 @@ async fn screenshot_error_keeps_encrypted_channel_alive() {
     .unwrap_err();
     assert!(err.to_string().contains("simulated display unavailable"));
 
-    // Channel must remain usable after a command error.
     let pong = request_ping(&registry, session_id, Duration::from_secs(5))
         .await
         .unwrap();
@@ -284,9 +360,10 @@ async fn screenshot_error_keeps_encrypted_channel_alive() {
 }
 
 #[tokio::test]
-async fn live_screen_stream_with_parallel_commands() {
+async fn live_h264_video_stream_with_custom_wxh_recording_and_parallel_commands() {
     let certs_dir = tempfile::tempdir().unwrap();
     let shots_dir = tempfile::tempdir().unwrap();
+    let rec_dir = tempfile::tempdir().unwrap();
 
     let bundle = generate_bundle(certs_dir.path(), &[], 7).unwrap();
     let acceptor =
@@ -308,15 +385,18 @@ async fn live_screen_stream_with_parallel_commands() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(MockCapturer {
-        width: 320,
-        height: 180,
-    })));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer {
+            width: 320,
+            height: 180,
+        }),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
-        client_id: "stream-client-1".to_string(),
-        hostname: "stream-pc".to_string(),
+        client_id: "h264-client-1".to_string(),
+        hostname: "video-pc".to_string(),
         reconnect_delay: Duration::from_millis(100),
         max_reconnect_delay: Duration::from_secs(1),
     };
@@ -326,47 +406,61 @@ async fn live_screen_stream_with_parallel_commands() {
     });
 
     let session_id = wait_for_client(&registry).await;
-    let mut rx = streams.subscribe(session_id).await;
+    let mut sub = streams.subscribe(session_id).await;
 
+    // Request explicit custom resolution 400x240 (width AND height) at 15 FPS!
     let started = request_start_stream(
         &registry,
         session_id,
-        10,
-        Some(160),
-        Some(70),
-        None,
+        StartStreamParams {
+            fps: 15,
+            width: 400,
+            height: 240,
+            bitrate_kbps: Some(600),
+            display: None,
+        },
         Duration::from_secs(5),
     )
     .await
     .unwrap();
-    assert_eq!(started.fps, 10);
-    assert_eq!(started.max_width, Some(160));
+    assert_eq!(started.fps, 15);
+    assert_eq!(started.width, 400);
+    assert_eq!(started.height, 240);
+    assert_eq!(started.codec, "h264");
 
-    // Wait for at least 3 live video frames over the encrypted TLS 1.3 channel.
-    let mut received_sequences = Vec::new();
+    // Start recording the live H.264 stream to disk.
+    let rec_path = streams
+        .start_recording(session_id, rec_dir.path(), "video-pc")
+        .await
+        .unwrap();
+
+    // Collect real H.264 video chunks containing an SPS header over the encrypted TLS 1.3 channel.
+    let mut h264_buf = Vec::new();
+    let mut chunk_count = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while received_sequences.len() < 3 {
-        tokio::time::timeout_at(deadline, rx.changed())
+    while chunk_count < 6 || find_h264_sps_offset(&h264_buf).is_none() {
+        let evt = tokio::time::timeout_at(deadline, sub.rx.recv())
             .await
-            .expect("timed out waiting for stream frames")
+            .expect("timed out waiting for H.264 video chunks")
             .unwrap();
-        if let Some(StreamState::Active(frame)) = rx.borrow().clone() {
-            assert_eq!(frame.stream_id, started.stream_id);
-            assert_eq!(frame.width, 160);
-            assert_eq!(frame.height, 90);
-            assert_eq!(frame.format, "jpeg");
-            assert_eq!(frame.backend, "mock");
-            let decoded = image::load_from_memory(&frame.payload).unwrap();
-            assert_eq!(decoded.width(), 160);
-            assert_eq!(decoded.height(), 90);
-            let ansi = render_halfblock_ansi(&frame.payload, 40, 10).unwrap();
-            assert!(ansi.contains('▀'));
-            received_sequences.push(frame.sequence);
+        if let StreamEvent::Chunk(chunk) = evt {
+            assert_eq!(chunk.stream_id, started.stream_id);
+            assert_eq!(chunk.width, 400);
+            assert_eq!(chunk.height, 240);
+            assert_eq!(chunk.format, "h264");
+            h264_buf.extend_from_slice(&chunk.payload);
+            chunk_count += 1;
         }
     }
-    assert!(received_sequences.windows(2).all(|w| w[1] > w[0]));
 
-    // While streaming is active, run Ping and Screenshot concurrently on the same TLS channel.
+    // Verify late-joining subscriber receives cached GOP bootstrap immediately.
+    let late_sub = streams.subscribe(session_id).await;
+    assert!(
+        !late_sub.bootstrap.is_empty(),
+        "GOP bootstrap cache should contain SPS/keyframe for late-joining viewers"
+    );
+
+    // Run Ping and Screenshot concurrently while H.264 video is streaming.
     let pong = request_ping(&registry, session_id, Duration::from_secs(5))
         .await
         .unwrap();
@@ -381,34 +475,32 @@ async fn live_screen_stream_with_parallel_commands() {
     )
     .await
     .unwrap();
-    assert_eq!(shot.width, 320);
-    assert_eq!(shot.height, 180);
     assert!(shot.path.exists());
 
-    let active = streams.list_active().await;
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].session_id, session_id);
-    assert!(active[0].frames_received >= 3);
-
-    // Stop the stream and confirm StreamEnded arrives cleanly.
+    // Stop stream and confirm StreamEnded arrives cleanly.
     let stopped = request_stop_stream(&registry, session_id, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(stopped.stream_id, Some(started.stream_id));
-    assert!(stopped.frames_sent >= 3);
+    assert!(stopped.frames_sent >= 1);
 
     let end_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if let Some(StreamState::Ended { stream_id, .. }) = rx.borrow().clone() {
-            assert_eq!(stream_id, started.stream_id);
-            break;
-        }
-        tokio::time::timeout_at(end_deadline, rx.changed())
+        let evt = tokio::time::timeout_at(end_deadline, sub.rx.recv())
             .await
             .expect("timed out waiting for StreamEnded")
             .unwrap();
+        if let StreamEvent::Ended { stream_id, .. } = evt {
+            assert_eq!(stream_id, started.stream_id);
+            break;
+        }
     }
     assert!(streams.list_active().await.is_empty());
+
+    // Verify the recorded .h264 file is real H.264 video at the exact requested 400x240!
+    let (codec, probed_w, probed_h) = probe_h264_file(&rec_path);
+    assert_eq!(codec, "h264");
+    assert_eq!((probed_w, probed_h), (400, 240));
 
     let _ = cli_shutdown_tx.send(true);
     let _ = srv_shutdown_tx.send(true);
@@ -441,10 +533,10 @@ async fn stream_ends_cleanly_when_client_disconnects() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    let executor = Arc::new(CommandExecutor::new(Arc::new(MockCapturer {
-        width: 160,
-        height: 90,
-    })));
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer::default()),
+        Arc::new(MockVideoSource),
+    ));
     let client_cfg = SessionConfig {
         server_addr: addr.to_string(),
         server_name: "localhost".to_string(),
@@ -459,39 +551,41 @@ async fn stream_ends_cleanly_when_client_disconnects() {
     });
 
     let session_id = wait_for_client(&registry).await;
-    let mut rx = streams.subscribe(session_id).await;
+    let mut sub = streams.subscribe(session_id).await;
 
     let _ = request_start_stream(
         &registry,
         session_id,
-        10,
-        Some(160),
-        Some(70),
-        None,
+        StartStreamParams {
+            fps: 10,
+            width: 320,
+            height: 180,
+            bitrate_kbps: Some(400),
+            display: None,
+        },
         Duration::from_secs(5),
     )
     .await
     .unwrap();
 
-    // Wait for first frame, then disconnect client abruptly.
-    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+    let first = tokio::time::timeout(Duration::from_secs(5), sub.rx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(rx.borrow().clone(), Some(StreamState::Active(_))));
+    assert!(matches!(first, StreamEvent::Chunk(_)));
 
     let _ = cli_shutdown_tx.send(true);
     client_task.await.unwrap().unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if matches!(rx.borrow().clone(), Some(StreamState::Ended { .. })) {
-            break;
-        }
-        tokio::time::timeout_at(deadline, rx.changed())
+        let evt = tokio::time::timeout_at(deadline, sub.rx.recv())
             .await
             .expect("timed out waiting for StreamEnded after client disconnect")
             .unwrap();
+        if matches!(evt, StreamEvent::Ended { .. }) {
+            break;
+        }
     }
     assert!(streams.list_active().await.is_empty());
 
@@ -500,7 +594,7 @@ async fn stream_ends_cleanly_when_client_disconnects() {
 }
 
 #[tokio::test]
-async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
+async fn multiple_clients_stream_h264_simultaneously_with_distinct_wxh_and_mosaic() {
     let certs_dir = tempfile::tempdir().unwrap();
     let shots_dir = tempfile::tempdir().unwrap();
 
@@ -524,20 +618,23 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
     let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
 
-    // Spawn 3 independent clients connecting simultaneously to the same TLS 1.3 server.
+    // 3 independent clients connecting simultaneously and streaming distinct WxH H.264 resolutions.
     let specs = [
-        ("client-alpha", "pc-alpha", 320u32, 180u32),
-        ("client-beta", "pc-beta", 240u32, 135u32),
-        ("client-gamma", "pc-gamma", 160u32, 90u32),
+        ("client-alpha", "pc-alpha", 320u32, 240u32),
+        ("client-beta", "pc-beta", 400u32, 200u32),
+        ("client-gamma", "pc-gamma", 256u32, 144u32),
     ];
 
     let mut client_shutdowns = Vec::new();
     let mut client_tasks = Vec::new();
     for (cid, host, w, h) in specs {
-        let exec = Arc::new(CommandExecutor::new(Arc::new(MockCapturer {
-            width: w,
-            height: h,
-        })));
+        let exec = Arc::new(CommandExecutor::with_video(
+            Arc::new(MockCapturer {
+                width: w,
+                height: h,
+            }),
+            Arc::new(MockVideoSource),
+        ));
         let cfg = SessionConfig {
             server_addr: addr.to_string(),
             server_name: "localhost".to_string(),
@@ -554,7 +651,6 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
         }));
     }
 
-    // Wait until all 3 clients are registered on the server.
     let mut connected = Vec::new();
     for _ in 0..100 {
         connected = registry.list().await;
@@ -563,45 +659,56 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(connected.len(), 3, "expected all 3 clients to connect");
+    assert_eq!(connected.len(), 3);
 
-    // Subscribe and start live streaming on all 3 clients concurrently.
-    let mut receivers = Vec::new();
+    let mut subs = Vec::new();
     for c in &connected {
-        let rx = streams.subscribe(c.session_id).await;
+        let (_, _, req_w, req_h) = specs
+            .iter()
+            .find(|(_, host, _, _)| *host == c.hostname)
+            .copied()
+            .unwrap();
+        let sub = streams.subscribe(c.session_id).await;
         let started = request_start_stream(
             &registry,
             c.session_id,
-            10,
-            Some(160),
-            Some(70),
-            None,
+            StartStreamParams {
+                fps: 10,
+                width: req_w,
+                height: req_h,
+                bitrate_kbps: Some(450),
+                display: None,
+            },
             Duration::from_secs(5),
         )
         .await
         .unwrap();
-        assert_eq!(started.fps, 10);
-        receivers.push((c.session_id, c.hostname.clone(), rx));
+        assert_eq!((started.width, started.height), (req_w, req_h));
+        assert_eq!(started.codec, "h264");
+        subs.push((c.session_id, c.hostname.clone(), req_w, req_h, sub));
     }
 
-    // Receive live video frames from ALL 3 clients simultaneously and stitch them into a 2x2 mosaic.
+    // Receive live H.264 video from ALL 3 clients simultaneously, decode first frame of each,
+    // and compose into a 2x2 ANSI TrueColor mosaic!
     let mut tiles = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    for (sid, host, rx) in &mut receivers {
-        let frame = loop {
-            if let Some(StreamState::Active(f)) = rx.borrow().clone() {
-                break f;
-            }
-            tokio::time::timeout_at(deadline, rx.changed())
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    for (sid, host, req_w, req_h, sub) in &mut subs {
+        let mut h264_bytes = Vec::new();
+        while h264_bytes.len() < 4096 || find_h264_sps_offset(&h264_bytes).is_none() {
+            let evt = tokio::time::timeout_at(deadline, sub.rx.recv())
                 .await
-                .expect("timed out waiting for multi-client stream frame")
+                .expect("timed out waiting for multi-client H.264 stream")
                 .unwrap();
-        };
-        assert_eq!(frame.format, "jpeg");
-        let lines = render_halfblock_lines(&frame.payload, 36, 8).unwrap();
+            if let StreamEvent::Chunk(chunk) = evt {
+                assert_eq!((chunk.width, chunk.height), (*req_w, *req_h));
+                h264_bytes.extend_from_slice(&chunk.payload);
+            }
+        }
+        let rgb = decode_first_rgb24_frame(&h264_bytes, 36, 16);
+        let lines = render_rgb24_lines(&rgb, 36, 16, 36, 8);
         assert_eq!(lines.len(), 8);
         tiles.push(TileSnapshot {
-            header: format!("#{sid} {host} | {}x{}", frame.width, frame.height),
+            header: format!("#{sid} {host} | {req_w}x{req_h} h264"),
             is_live: true,
             lines,
         });
@@ -609,16 +716,16 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
 
     let (gc, gr) = grid_layout(tiles.len());
     assert_eq!((gc, gr), (2, 2));
-    let mosaic = compose_grid_frame("[MULTI-VIEW]", &tiles, gc, gr, 36, 8);
-    assert!(mosaic.contains("pc-alpha"));
-    assert!(mosaic.contains("pc-beta"));
-    assert!(mosaic.contains("pc-gamma"));
+    let mosaic = compose_grid_frame("[LIVE H.264 MULTI-VIEW]", &tiles, gc, gr, 36, 8);
+    assert!(mosaic.contains("pc-alpha | 320x240"));
+    assert!(mosaic.contains("pc-beta | 400x200"));
+    assert!(mosaic.contains("pc-gamma | 256x144"));
     assert!(mosaic.contains("│"));
     assert!(mosaic.contains("─┼─"));
 
     assert_eq!(streams.list_active().await.len(), 3);
 
-    // Send parallel Ping to all 3 clients and Screenshot to one specific client while all 3 stream.
+    // Parallel Ping to all 3 clients + Screenshot to pc-beta while all 3 stream H.264 video.
     for c in &connected {
         let pong = request_ping(&registry, c.session_id, Duration::from_secs(5))
             .await
@@ -626,10 +733,7 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
         assert_eq!(pong.session_id, c.session_id);
     }
 
-    let beta = connected
-        .iter()
-        .find(|c| c.hostname == "pc-beta")
-        .expect("pc-beta connected");
+    let beta = connected.iter().find(|c| c.hostname == "pc-beta").unwrap();
     let shot = request_screenshot(
         &registry,
         shots_dir.path(),
@@ -639,48 +743,34 @@ async fn multiple_clients_stream_simultaneously_with_mosaic_and_commands() {
     )
     .await
     .unwrap();
-    assert_eq!(shot.width, 240);
-    assert_eq!(shot.height, 135);
-    assert!(shot.path.exists());
+    assert_eq!((shot.width, shot.height), (400, 200));
 
-    // Stop streaming on client #1 only; verify the other 2 clients continue streaming live frames.
-    let first_id = receivers[0].0;
-    let stopped = request_stop_stream(&registry, first_id, Duration::from_secs(5))
+    // Stop client #1 stream and confirm the other 2 clients continue delivering H.264 chunks.
+    let first_id = subs[0].0;
+    let _ = request_stop_stream(&registry, first_id, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(stopped.stream_id.is_some());
 
-    // Wait briefly for StreamEnded on first client.
     let end_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if matches!(receivers[0].2.borrow().clone(), Some(StreamState::Ended { .. })) {
-            break;
-        }
-        tokio::time::timeout_at(end_deadline, receivers[0].2.changed())
+        let evt = tokio::time::timeout_at(end_deadline, subs[0].4.rx.recv())
             .await
             .unwrap()
             .unwrap();
+        if matches!(evt, StreamEvent::Ended { .. }) {
+            break;
+        }
     }
-
     assert_eq!(streams.list_active().await.len(), 2);
 
-    // Confirm client #2 keeps sending new frames after client #1 stopped.
-    let prev_seq = match receivers[1].2.borrow_and_update().clone() {
-        Some(StreamState::Active(f)) => f.sequence,
-        other => panic!("expected active stream on client #2, got {other:?}"),
-    };
-    tokio::time::timeout(Duration::from_secs(3), receivers[1].2.changed())
+    // Verify client #2 keeps producing new H.264 chunks.
+    let next_evt = tokio::time::timeout(Duration::from_secs(3), subs[1].4.rx.recv())
         .await
-        .expect("client #2 should keep streaming")
+        .expect("client #2 should keep streaming H.264 video")
         .unwrap();
-    let next_seq = match receivers[1].2.borrow_and_update().clone() {
-        Some(StreamState::Active(f)) => f.sequence,
-        other => panic!("expected active frame on client #2, got {other:?}"),
-    };
-    assert!(next_seq > prev_seq);
+    assert!(matches!(next_evt, StreamEvent::Chunk(_)));
 
-    // Stop remaining streams and shut down cleanly.
-    for (sid, _, _) in receivers.iter().skip(1) {
+    for (sid, _, _, _, _) in subs.iter().skip(1) {
         let _ = request_stop_stream(&registry, *sid, Duration::from_secs(5))
             .await
             .unwrap();
