@@ -135,7 +135,7 @@ pub enum CommandKind {
         /// Optional target H.264 bitrate in kbps (auto-selected when omitted).
         #[serde(default)]
         bitrate_kbps: Option<u32>,
-        /// Optional display index (X11 / macOS).
+        /// Optional display/screen index (Linux X11).
         #[serde(default)]
         display: Option<usize>,
     },

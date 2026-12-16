@@ -135,7 +135,7 @@ pub enum CommandKind {
         /// Optional target H.264 bitrate in kbps (auto-selected when omitted).
         #[serde(default)]
         bitrate_kbps: Option<u32>,
-        /// Optional display index (X11 / macOS).
+        /// Optional display/screen index (Linux X11).
         #[serde(default)]
         display: Option<usize>,
     },
@@ -337,7 +337,7 @@ mod tests {
                 width: 1280,
                 height: 720,
                 format: "h264".to_string(),
-                backend: "pipewire-openh264".to_string(),
+                backend: "x11grab-x264".to_string(),
             },
             vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E],
         );

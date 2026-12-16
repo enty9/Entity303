@@ -16,7 +16,6 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -25,8 +24,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "screenshot", "screencast"] }
-libc = "0.2"
 x11rb = { version = "0.13", default-features = false, features = ["image"] }
 
 [dev-dependencies]

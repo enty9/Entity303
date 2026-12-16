@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,10 +44,8 @@ pub trait ScreenCapturer: Send + Sync {
 /// Real operating-system screen capturer.
 ///
 /// Supported backends:
-/// - **Linux (Wayland)**: XDG Desktop Portal (`ashpd`) -> `grim` CLI fallback -> XWayland `x11rb`.
 /// - **Linux (X11)**: Pure-Rust X11 root-window capture (`x11rb`).
 /// - **Windows**: Win32 GDI (`BitBlt` / `GetDIBits`).
-/// - **macOS**: Native `screencapture`.
 #[derive(Debug, Default)]
 pub struct SystemCapturer;
 
@@ -116,8 +113,7 @@ impl ScreenCapturer for MockCapturer {
     }
 }
 
-/// Downscale (if wider than `max_width`) and JPEG-encode a captured image for low-bandwidth
-/// real-time streaming.
+/// Downscale (if wider than `max_width`) and JPEG-encode a captured image.
 pub fn encode_stream_jpeg(
     image_bytes: &[u8],
     max_width: Option<u32>,
@@ -156,173 +152,18 @@ pub(crate) fn encode_rgba_png(img: &RgbaImage) -> Result<Vec<u8>, CaptureError> 
     Ok(out)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn decode_or_convert_png(bytes: Vec<u8>, backend: &str) -> Result<CapturedImage, CaptureError> {
-    let dyn_img = image::load_from_memory(&bytes)?;
-    let width = dyn_img.width();
-    let height = dyn_img.height();
-
-    // Ensure the wire payload is always valid PNG.
-    let is_png = bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    let png_bytes = if is_png {
-        bytes
-    } else {
-        let mut buf = Cursor::new(Vec::new());
-        dyn_img.write_to(&mut buf, image::ImageFormat::Png)?;
-        buf.into_inner()
-    };
-
-    Ok(CapturedImage {
-        width,
-        height,
-        format: "png".to_string(),
-        backend: backend.to_string(),
-        png_bytes,
-    })
-}
-
 // ============================================================================
-// Linux backends: Wayland (XDG Portal -> grim) & X11 (x11rb)
+// Linux X11 backend (pure-Rust x11rb)
 // ============================================================================
 #[cfg(target_os = "linux")]
 async fn capture_platform(display: Option<usize>) -> Result<CapturedImage, CaptureError> {
-    use std::env;
-
-    let mut errors: Vec<String> = Vec::new();
-    let is_wayland = env::var_os("WAYLAND_DISPLAY").is_some()
-        || env::var("XDG_SESSION_TYPE")
-            .map(|v| v.eq_ignore_ascii_case("wayland"))
-            .unwrap_or(false);
-    let has_x11 = env::var_os("DISPLAY").is_some();
-
-    if is_wayland {
-        if env::var_os("NIRI_SOCKET").is_some() {
-            match capture_linux_niri().await {
-                Ok(img) => return Ok(img),
-                Err(err) => errors.push(format!("niri: {err}")),
-            }
-        }
-
-        match capture_linux_xdg_portal().await {
-            Ok(img) => return Ok(img),
-            Err(err) => errors.push(format!("xdg-desktop-portal: {err}")),
-        }
-
-        match capture_linux_grim().await {
-            Ok(img) => return Ok(img),
-            Err(err) => errors.push(format!("grim: {err}")),
-        }
-    }
-
-    if has_x11 {
-        match capture_linux_x11(display).await {
-            Ok(img) => return Ok(img),
-            Err(err) => errors.push(format!("x11rb: {err}")),
-        }
-    } else if !is_wayland {
-        // Even if WAYLAND_DISPLAY is unset, a D-Bus desktop session might still expose the portal.
-        if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
-            match capture_linux_xdg_portal().await {
-                Ok(img) => return Ok(img),
-                Err(err) => errors.push(format!("xdg-desktop-portal: {err}")),
-            }
-        }
-    }
-
-    if errors.is_empty() {
+    if std::env::var_os("DISPLAY").is_none() {
         return Err(CaptureError::Failed(
-            "no active Wayland or X11 display detected (WAYLAND_DISPLAY and DISPLAY are unset; pass --mock-screen for headless testing)"
+            "X11 DISPLAY is not set (only Linux X11 and Windows are supported; pass --mock-screen for headless testing)"
                 .to_string(),
         ));
     }
 
-    Err(CaptureError::Failed(format!(
-        "all Linux capture backends failed ({})",
-        errors.join("; ")
-    )))
-}
-
-#[cfg(target_os = "linux")]
-async fn capture_linux_niri() -> Result<CapturedImage, CaptureError> {
-    use std::time::Duration;
-
-    let tmp_dir = tempfile::tempdir()?;
-    let target = tmp_dir.path().join("niri-screenshot.png");
-
-    let output = tokio::process::Command::new("niri")
-        .args(["msg", "action", "screenshot-screen", "--path"])
-        .arg(&target)
-        .output()
-        .await
-        .map_err(|e| CaptureError::Failed(format!("could not invoke niri: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CaptureError::Failed(format!(
-            "niri exited with {}: {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-
-    // niri writes the screenshot file asynchronously right after handling the IPC action.
-    for _ in 0..40 {
-        if let Ok(bytes) = tokio::fs::read(&target).await {
-            if !bytes.is_empty() {
-                if let Ok(img) = decode_or_convert_png(bytes, "niri") {
-                    return Ok(img);
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    Err(CaptureError::Failed(
-        "timed out waiting for niri to write screenshot file".to_string(),
-    ))
-}
-
-#[cfg(target_os = "linux")]
-async fn capture_linux_xdg_portal() -> Result<CapturedImage, CaptureError> {
-    use ashpd::desktop::screenshot::Screenshot;
-
-    let response = Screenshot::request()
-        .interactive(false)
-        .modal(false)
-        .send()
-        .await
-        .map_err(|e| CaptureError::Failed(e.to_string()))?
-        .response()
-        .map_err(|e| CaptureError::Failed(e.to_string()))?;
-
-    let path = file_uri_to_path(response.uri().as_str())
-        .ok_or_else(|| CaptureError::Failed(format!("unsupported portal URI: {}", response.uri())))?;
-    let bytes = tokio::fs::read(&path).await?;
-    decode_or_convert_png(bytes, "xdg-desktop-portal")
-}
-
-#[cfg(target_os = "linux")]
-async fn capture_linux_grim() -> Result<CapturedImage, CaptureError> {
-    let output = tokio::process::Command::new("grim")
-        .arg("-")
-        .output()
-        .await
-        .map_err(|e| CaptureError::Failed(format!("could not invoke grim: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CaptureError::Failed(format!(
-            "grim exited with {}: {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-
-    decode_or_convert_png(output.stdout, "grim")
-}
-
-#[cfg(target_os = "linux")]
-async fn capture_linux_x11(display: Option<usize>) -> Result<CapturedImage, CaptureError> {
     tokio::task::spawn_blocking(move || capture_linux_x11_sync(display))
         .await
         .map_err(|e| CaptureError::Failed(format!("x11 capture task panicked: {e}")))?
@@ -383,66 +224,6 @@ fn capture_linux_x11_sync(display: Option<usize>) -> Result<CapturedImage, Captu
         backend: "x11rb".to_string(),
         png_bytes,
     })
-}
-
-#[cfg(target_os = "linux")]
-fn file_uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
-    let rest = uri
-        .strip_prefix("file://localhost/")
-        .map(|s| format!("/{s}"))
-        .or_else(|| uri.strip_prefix("file://").map(str::to_string))?;
-
-    let mut decoded = Vec::with_capacity(rest.len());
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-            let val = u8::from_str_radix(hex, 16).ok()?;
-            decoded.push(val);
-            i += 3;
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-    }
-
-    use std::os::unix::ffi::OsStringExt;
-    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-        decoded,
-    )))
-}
-
-// ============================================================================
-// macOS backend: native `screencapture`
-// ============================================================================
-#[cfg(target_os = "macos")]
-async fn capture_platform(display: Option<usize>) -> Result<CapturedImage, CaptureError> {
-    let tmp = tempfile::Builder::new()
-        .prefix("entity303-shot-")
-        .suffix(".png")
-        .tempfile()?;
-    let tmp_path = tmp.path().to_path_buf();
-
-    let mut cmd = tokio::process::Command::new("/usr/sbin/screencapture");
-    cmd.args(["-x", "-t", "png"]);
-    if let Some(idx) = display {
-        cmd.arg("-D").arg((idx + 1).to_string());
-    }
-    cmd.arg(&tmp_path);
-
-    let output = cmd.output().await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CaptureError::Failed(format!(
-            "screencapture failed with {}: {}",
-            output.status,
-            stderr.trim()
-        )));
-    }
-
-    let bytes = tokio::fs::read(&tmp_path).await?;
-    decode_or_convert_png(bytes, "macos-screencapture")
 }
 
 // ============================================================================
@@ -589,7 +370,6 @@ fn capture_windows_gdi() -> Result<CapturedImage, CaptureError> {
             ));
         }
 
-        // Convert BGRA -> RGBA
         for chunk in buf.chunks_exact_mut(4) {
             chunk.swap(0, 2);
             chunk[3] = 255;
@@ -609,10 +389,10 @@ fn capture_windows_gdi() -> Result<CapturedImage, CaptureError> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 async fn capture_platform(_display: Option<usize>) -> Result<CapturedImage, CaptureError> {
     Err(CaptureError::Failed(
-        "screen capture is not implemented for this OS".to_string(),
+        "screen capture is only supported on Linux X11 and Windows".to_string(),
     ))
 }
 
@@ -643,15 +423,5 @@ mod tests {
         let decoded_jpeg = image::load_from_memory(&jpeg).unwrap();
         assert_eq!(decoded_jpeg.width(), 160);
         assert_eq!(decoded_jpeg.height(), 90);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn decodes_percent_encoded_file_uri() {
-        let path = file_uri_to_path("file:///home/user/My%20Pictures/shot%201.png").unwrap();
-        assert_eq!(
-            path,
-            std::path::PathBuf::from("/home/user/My Pictures/shot 1.png")
-        );
     }
 }
