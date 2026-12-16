@@ -4,7 +4,7 @@
 
 Клиент сам инициирует зашифрованное TCP-соединение с сервером, регистрируется и ожидает команды по **тому же самому** каналу. Реализованы:
 - **одиночный скриншот экрана** (`screenshot`) — клиент снимает экран и отправляет бинарный PNG на сервер, который проверяет сигнатуру и сохраняет файл на диск;
-- **потоковая передача реального H.264-видео с экрана от нескольких клиентов одновременно** (`stream`, `stream-all`, `view`, `view-all`, `record`) — к одному серверу подключаются сразу несколько клиентов; каждый ведёт непрерывный видеозахват экрана (PipeWire ScreenCast + GStreamer OpenH264 на Wayland, FFmpeg `x11grab`/`gdigrab`/`avfoundation` + `libx264` на X11/Windows/macOS) с явным разрешением **`width × height`**, передаёт битовый поток **H.264 (Annex-B)** по своему TLS-каналу с приоритизацией команд, а сервер декодирует его в реальном времени в **мозаичную сетку (1×1, 2×1, 2×2, 3×2, 3×3)** прямо в терминале и при желании записывает в `recordings/*.h264`, позволяя параллельно отправлять команды любым клиентам (`ping`, `ping-all`, `screenshot`, `stream-stop` и др.).
+- **потоковая передача реального H.264-видео с экрана от нескольких клиентов одновременно** (`stream`, `stream-all`, `view`, `view-all`, `record`) — к одному серверу подключаются сразу несколько клиентов; каждый ведёт непрерывный видеозахват экрана (FFmpeg `x11grab` на Linux X11 и `gdigrab` на Windows + `libx264`) с явным разрешением **`width × height`**, передаёт битовый поток **H.264 (Annex-B)** по своему TLS-каналу с приоритизацией команд, а сервер декодирует его в реальном времени в **мозаичную сетку (1×1, 2×1, 2×2, 3×2, 3×3)** прямо в терминале и при желании записывает в `recordings/*.h264`, позволяя параллельно отправлять команды любым клиентам (`ping`, `ping-all`, `screenshot`, `stream-stop` и др.).
 
 ---
 
@@ -17,7 +17,7 @@
 5. [Как устроен сервер (`server/`)](#как-устроен-сервер-server)
 6. [Как устроен клиент (`client/`)](#как-устроен-клиент-client)
 7. [Потоковая трансляция экрана и просмотр в терминале](#потоковая-трансляция-экрана-и-просмотр-в-терминале)
-8. [Захват скриншотов на разных ОС](#захват-скриншотов-на-разных-ос)
+8. [Захват экрана на поддерживаемых ОС](#захват-экрана-на-поддерживаемых-ос)
 9. [Быстрый старт](#быстрый-старт)
 10. [Команды интерактивной консоли сервера](#команды-интерактивной-консоли-сервера)
 11. [Как добавить новую команду](#как-добавить-новую-команду)
@@ -60,7 +60,7 @@ Entity303/
     │   ├── protocol.rs        # Бинарный фреймовый протокол E303 (совместимый с сервером)
     │   ├── session.rs         # Подключение, Hello/Welcome, приоритетный writer и reconnect
     │   ├── commands.rs        # Расширяемый диспетчер команд (Ping, Screenshot, Start/StopStream)
-    │   ├── video.rs           # Видеозахват H.264: Wayland PipeWire/GStreamer, X11/Win/macOS FFmpeg
+    │   ├── video.rs           # Видеозахват H.264 (FFmpeg): Linux X11 (`x11grab`) и Windows (`gdigrab`)
     │   ├── stream.rs          # StreamManager: потоковое чтение H.264 и отправка по TLS
     │   └── screenshot.rs      # Кроссплатформенный одиночный скриншот + MockCapturer
     └── tests/
@@ -91,7 +91,7 @@ sequenceDiagram
 
     Note over S: Оператор вводит: stream 1 15 1280x720 (или stream 1 15 1280 720)
     S->>C: Frame: Command { request_id: 2, action: start_stream, fps: 15, width: 1280, height: 720 }
-    Note over C: PipeWire ScreenCast / FFmpeg → кодирование H.264 Annex-B
+    Note over C: FFmpeg (x11grab / gdigrab) → кодирование H.264 Annex-B
     C->>S: Frame: Response { request_id: 2, status: stream_started, codec: h264, 1280x720 }
     loop Живой видеопоток H.264 (в параллельной задаче)
         C->>S: Frame: StreamFrame { stream_id: 1, seq, 1280x720, format: h264 } + H.264 Annex-B bytes
@@ -193,7 +193,7 @@ sequenceDiagram
        "width": 1920,
        "height": 1080,
        "format": "png",
-       "backend": "niri"
+       "backend": "x11rb"
      }
    }
    ```
@@ -208,7 +208,7 @@ sequenceDiagram
      "width": 1280,
      "height": 720,
      "format": "h264",
-     "backend": "pipewire-openh264"
+     "backend": "x11grab-x264"
    }
    ```
 6. `StreamEnded` (Клиент → Сервер) — уведомление о завершении потока (по команде `StopStream`, при ошибке захвата или разрыве):
@@ -251,14 +251,14 @@ sequenceDiagram
 - **`commands.rs`**:
   - `CommandExecutor` диспетчеризует `Ping`, `Screenshot`, `StartStream` и `StopStream`, преобразуя ошибки в `CommandResult::Error` без обрыва сессии.
 - **`video.rs` (`SystemVideoSource`, `MockVideoSource`)**:
-  - Реализует настоящий непрерывный видеозахват экрана с кодированием **H.264 (Annex-B)** в реальном времени и точным масштабированием до указанных `width × height` (округляется до чётных размеров `>= 64×64` для `yuv420p`/`I420`).
-  - На **Linux Wayland** открывает нативную сессию **XDG Desktop Portal `ScreenCast`** (`ashpd`), получает файловый дескриптор PipeWire (`OwnedFd`) и `node_id` монитора, кэширует `restore_token` в памяти и передаёт дескриптор в `gst-launch-1.0 pipewiresrc fd=3 ... ! videoscale add-borders=true ! videorate ! openh264enc ! h264parse config-interval=1 ! fdsink fd=1`.
-  - На **Linux X11 / Windows / macOS** запускает непрерывный захват через `ffmpeg` (`x11grab` / `gdigrab` / `avfoundation`) + `libx264 -preset ultrafast -tune zerolatency`.
+  - Реализует настоящий непрерывный видеозахват экрана с кодированием **H.264 (Annex-B)** в реальном времени и точным масштабированием до указанных `width × height` (округляется до чётных размеров `>= 64×64` для `yuv420p`).
+  - На **Linux X11** запускает непрерывный захват через `ffmpeg -f x11grab` (`x11grab-x264`) с кодеком `libx264 -preset ultrafast -tune zerolatency`.
+  - На **Windows** запускает непрерывный захват через `ffmpeg -f gdigrab` (`gdigrab-x264`) с кодеком `libx264 -preset ultrafast -tune zerolatency`.
   - В режиме `--mock-screen` генерирует настоящий живой H.264-видеопоток через `ffmpeg -re -f lavfi -i testsrc2=size=WxH:rate=FPS -c:v libx264`.
 - **`stream.rs` (`StreamManager`)**:
-  - Запускает `VideoSession`, асинхронно читает битовый поток H.264 Annex-B из stdout кодера и отправляет его чанками в `stream_tx` (очередь 64 чанка без потери P-кадров), при этом корректно завершает процесс кодера и закрывает портал ScreenCast при `StopStream` или разрыве связи.
+  - Запускает `VideoSession`, асинхронно читает битовый поток H.264 Annex-B из stdout кодера и отправляет его чанками в `stream_tx` (очередь 64 чанка без потери P-кадров), корректно завершая процесс кодера при `StopStream` или разрыве связи.
 - **`screenshot.rs`**:
-  - Используется для одиночной команды `screenshot` (PNG) за трейтом `ScreenCapturer`.
+  - Используется для одиночной команды `screenshot` (PNG) за трейтом `ScreenCapturer` (Linux X11 `x11rb` и Windows Win32 GDI).
 
 ---
 
@@ -267,7 +267,7 @@ sequenceDiagram
 Как работает настоящий видеозахват и просмотр H.264-видео в реальном времени одновременно с вводом команд:
 
 1. **Непрерывный видеозахват и кодирование H.264 на клиенте (`client/src/video.rs`)**:
-   - По команде `stream <id> [fps] [WxH | W H]` клиент открывает системный видеопоток (PipeWire ScreenCast на Wayland или `x11grab`/`gdigrab`/`avfoundation` на остальных платформах) и кодирует его в **H.264 Annex-B** с периодическими ключевыми кадрами + SPS/PPS каждую секунду (`gop-size = fps`).
+   - По команде `stream <id> [fps] [WxH | W H]` клиент открывает системный видеопоток (`x11grab` на Linux X11 или `gdigrab` на Windows) и кодирует его в **H.264 Annex-B** с периодическими ключевыми кадрами + SPS/PPS каждую секунду (`-g <fps>`).
    - Разрешение задаётся явно обоими параметрами (`width` и `height`, например `1280x720`, `800 600`, `1920x1080`) с автоматическим сохранением пропорций (letterboxing без искажений).
 2. **Мультиплексирование по одному TLS-каналу**:
    - Чанки H.264 (`StreamFrame`) и ответы на команды (`Response`) идут по одному зашифрованному потоку `TlsStream`, при этом `control_tx` имеет строгий приоритет (`biased`), поэтому команды `ping`, `screenshot`, `stream-stop` срабатывают мгновенно.
@@ -278,17 +278,15 @@ sequenceDiagram
 
 ---
 
-## Захват скриншотов на разных ОС
+## Захват экрана на поддерживаемых ОС
 
-`SystemCapturer` автоматически выбирает подходящий бэкенд в зависимости от ОС и графической сессии:
+Поддерживаются **Linux X11** и **Windows** (а также `--mock-screen` для headless-тестирования):
 
-| ОС / Среда | Порядок бэкендов | Подробности |
-| --- | --- | --- |
-| **Linux (Wayland)** | 1. `niri` (`NIRI_SOCKET`)<br>2. `xdg-desktop-portal` (`ashpd`)<br>3. `grim`<br>4. `x11rb` (если есть `DISPLAY`) | В композиторе `niri` использует нативный `niri msg action screenshot-screen --path`; на GNOME/KDE/Hyprland/Sway обращается к `org.freedesktop.portal.Screenshot` через `ashpd` или к `grim -`. |
-| **Linux (X11)** | `x11rb` | Чистый Rust без внешних библиотек C: запрашивает `GetImage` корневого окна, декодирует пиксели через `PixelLayout` и кодирует PNG через `image`. |
-| **Windows** | Win32 GDI | Прямой вызов `GetDC` / `BitBlt` / `GetDIBits` (`user32.dll`, `gdi32.dll`), конвертация BGRA → RGBA и кодирование PNG. |
-| **macOS** | `screencapture` | Вызов системного `/usr/sbin/screencapture -x -t png` во временный файл с автоудалением. |
-| **Headless / Тесты** | `MockCapturer` (`--mock-screen`) | Генерирует валидный тестовый PNG 640×360 без графического окружения. |
+| ОС / Среда | Одиночный скриншот (`screenshot`) | Живое видео (`stream`) | Подробности |
+| --- | --- | --- | --- |
+| **Linux (X11)** | `x11rb` (PNG) | `ffmpeg -f x11grab` → `libx264` (`h264`) | Для скриншота использует чистый Rust `x11rb` (`GetImage`); для видео — непрерывный захват X11 через FFmpeg. Требуется переменная `DISPLAY`. |
+| **Windows** | Win32 GDI (PNG) | `ffmpeg -f gdigrab` → `libx264` (`h264`) | Для скриншота — прямой вызов `GetDC` / `BitBlt` / `GetDIBits`; для видео — непрерывный захват рабочего стола через FFmpeg. |
+| **Headless / Тесты** | `MockCapturer` (PNG) | `MockVideoSource` (`ffmpeg lavfi testsrc2` → `libx264`) | Включается флагом `--mock-screen`, не требует графического дисплея. |
 
 ---
 
@@ -297,10 +295,9 @@ sequenceDiagram
 ### Требования
 
 - Rust **1.88+** и Cargo (`rustc --version`).
-- Для реальной потоковой передачи и декодирования H.264:
-  - **На сервере**: `ffmpeg` (для декодирования H.264 в реальном времени в терминальной мозаике).
-  - **На клиенте (Linux Wayland)**: `xdg-desktop-portal` с поддержкой ScreenCast, PipeWire и `gst-launch-1.0` с плагинами `pipewiresrc`, `openh264enc`, `h264parse`.
-  - **На клиенте (Linux X11 / Windows / macOS / `--mock-screen`)**: `ffmpeg` с кодеком `libx264`.
+- `ffmpeg` (с поддержкой кодека `libx264`):
+  - **На сервере** — для низколатентного декодирования H.264 в терминальной мозаике.
+  - **На клиенте** (Linux X11 / Windows / `--mock-screen`) — для непрерывного захвата и кодирования H.264-видео.
 
 ### 1. Сборка проекта
 
@@ -413,8 +410,8 @@ stream 2 15 800x600
 # Пока вверху терминала в реальном времени декодируются оба H.264-потока рядом, внизу работают команды:
 streams
 CLIENT   STREAM_ID  CHUNKS     BITRATE      RESOLUTION   CODEC    BACKEND              RECORDING
-1        1          48         1840 kbps    1280x720     h264     pipewire-openh264    recordings/video-client-1-...h264
-2        1          45         960 kbps     800x600      h264     x11grab-x264         -
+1        1          48         1840 kbps    1280x720     h264     x11grab-x264         recordings/video-client-1-...h264
+2        1          45         960 kbps     800x600      h264     gdigrab-x264         -
 
 ping-all
   [OK] client #1 (workstation-1): rtt=1.47ms
