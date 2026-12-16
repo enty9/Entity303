@@ -47,6 +47,7 @@ pub struct StreamSummary {
 struct ClientStreamEntry {
     tx: watch::Sender<Option<StreamState>>,
     active_stream_id: Option<u64>,
+    last_ended_stream_id: u64,
     started_at: Instant,
     frames_received: u64,
     bytes_received: u64,
@@ -62,6 +63,7 @@ impl ClientStreamEntry {
         Self {
             tx,
             active_stream_id: None,
+            last_ended_stream_id: 0,
             started_at: Instant::now(),
             frames_received: 0,
             bytes_received: 0,
@@ -112,11 +114,16 @@ impl StreamHub {
     }
 
     /// Publish a freshly received `StreamFrame` from `frame.session_id`.
+    /// Late in-flight frames belonging to an already-ended stream are safely ignored.
     pub async fn publish_frame(&self, frame: IncomingStreamFrame) {
         let mut map = self.entries.write().await;
         let entry = map
             .entry(frame.session_id)
             .or_insert_with(ClientStreamEntry::new);
+
+        if frame.stream_id <= entry.last_ended_stream_id {
+            return;
+        }
 
         if entry.active_stream_id != Some(frame.stream_id) {
             entry.active_stream_id = Some(frame.stream_id);
@@ -146,16 +153,16 @@ impl StreamHub {
         reason: String,
     ) {
         let mut map = self.entries.write().await;
-        if let Some(entry) = map.get_mut(&session_id) {
-            if entry.active_stream_id == Some(stream_id) {
-                entry.active_stream_id = None;
-            }
-            entry.tx.send_replace(Some(StreamState::Ended {
-                stream_id,
-                frames_sent,
-                reason,
-            }));
+        let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
+        entry.last_ended_stream_id = entry.last_ended_stream_id.max(stream_id);
+        if entry.active_stream_id == Some(stream_id) {
+            entry.active_stream_id = None;
         }
+        entry.tx.send_replace(Some(StreamState::Ended {
+            stream_id,
+            frames_sent,
+            reason,
+        }));
     }
 
     /// Clean up stream state when a client disconnects.
