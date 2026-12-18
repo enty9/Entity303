@@ -11,8 +11,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    read_frame, write_frame, CommandKind, CommandResult, Frame, MessageHeader, ProtocolError,
-    PROTOCOL_VERSION,
+    read_frame, write_frame, CommandKind, CommandResult, DirectoryEntry, Frame, MessageHeader,
+    ProtocolError, PROTOCOL_VERSION,
 };
 use crate::registry::{ClientMetadata, ClientRegistry, CommandOutcome, PendingRequests};
 use crate::storage;
@@ -64,12 +64,48 @@ pub struct StartStreamParams {
     pub display: Option<usize>,
 }
 
-/// Summary returned after stopping a live screen stream on a client.
+/// Parameters for starting a live PC camera video stream.
+#[derive(Debug, Clone)]
+pub struct CameraStreamParams {
+    pub fps: u8,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: Option<u32>,
+    pub device: Option<String>,
+}
+
+/// Summary returned after stopping a live screen/camera stream on a client.
 #[derive(Debug, Clone)]
 pub struct StoppedStream {
     pub session_id: u64,
     pub stream_id: Option<u64>,
     pub frames_sent: u64,
+}
+
+/// Summary returned after creating a file on a client.
+#[derive(Debug, Clone)]
+pub struct CreatedFile {
+    pub session_id: u64,
+    pub path: String,
+    pub bytes_written: u64,
+}
+
+/// Summary returned after listing directories on a client.
+#[derive(Debug, Clone)]
+pub struct DirectoryListing {
+    pub session_id: u64,
+    pub path: String,
+    pub recursive: bool,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+/// Summary returned after launching a file/program on a client.
+#[derive(Debug, Clone)]
+pub struct LaunchedFile {
+    pub session_id: u64,
+    pub path: String,
+    pub pid: Option<u32>,
+    pub launcher: String,
 }
 
 /// Core TLS 1.3 command server managing client connections, commands, and incoming screen streams.
@@ -300,6 +336,190 @@ pub async fn request_stop_stream(
         )),
         other => Err(anyhow!(
             "unexpected response to StopStream from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to start continuously streaming real H.264 camera video over TLS.
+pub async fn request_start_camera_stream(
+    registry: &ClientRegistry,
+    session_id: u64,
+    params: CameraStreamParams,
+    timeout: Duration,
+) -> Result<StartedStream> {
+    let outcome = registry
+        .send_command(
+            session_id,
+            CommandKind::StartCameraStream {
+                fps: params.fps,
+                width: params.width,
+                height: params.height,
+                bitrate_kbps: params.bitrate_kbps,
+                device: params.device,
+            },
+            timeout,
+        )
+        .await?;
+
+    match outcome.result {
+        CommandResult::StreamStarted {
+            stream_id,
+            fps,
+            width,
+            height,
+            codec,
+            backend,
+        } => Ok(StartedStream {
+            session_id,
+            stream_id,
+            fps,
+            width,
+            height,
+            codec,
+            backend,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to start camera stream: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to StartCameraStream from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to stop its active camera stream.
+pub async fn request_stop_camera_stream(
+    registry: &ClientRegistry,
+    session_id: u64,
+    timeout: Duration,
+) -> Result<StoppedStream> {
+    let outcome = registry
+        .send_command(session_id, CommandKind::StopCameraStream, timeout)
+        .await?;
+
+    match outcome.result {
+        CommandResult::StreamStopped {
+            stream_id,
+            frames_sent,
+        } => Ok(StoppedStream {
+            session_id,
+            stream_id,
+            frames_sent,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to stop camera stream: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to StopCameraStream from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to create a file at `path` with optional text content.
+pub async fn request_create_file(
+    registry: &ClientRegistry,
+    session_id: u64,
+    path: String,
+    content: Option<String>,
+    timeout: Duration,
+) -> Result<CreatedFile> {
+    let outcome = registry
+        .send_command(
+            session_id,
+            CommandKind::CreateFile {
+                path,
+                content,
+            },
+            timeout,
+        )
+        .await?;
+
+    match outcome.result {
+        CommandResult::FileCreated {
+            path,
+            bytes_written,
+        } => Ok(CreatedFile {
+            session_id,
+            path,
+            bytes_written,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to create file: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to CreateFile from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to list directories/entries at `path`.
+pub async fn request_list_directories(
+    registry: &ClientRegistry,
+    session_id: u64,
+    path: Option<String>,
+    recursive: bool,
+    timeout: Duration,
+) -> Result<DirectoryListing> {
+    let outcome = registry
+        .send_command(
+            session_id,
+            CommandKind::ListDirectories { path, recursive },
+            timeout,
+        )
+        .await?;
+
+    match outcome.result {
+        CommandResult::Directories {
+            path,
+            recursive,
+            entries,
+        } => Ok(DirectoryListing {
+            session_id,
+            path,
+            recursive,
+            entries,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to list directories: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to ListDirectories from client #{session_id}: {other:?}"
+        )),
+    }
+}
+
+/// Instruct a client to launch/execute a file or program at `path`.
+pub async fn request_launch_file(
+    registry: &ClientRegistry,
+    session_id: u64,
+    path: String,
+    args: Vec<String>,
+    timeout: Duration,
+) -> Result<LaunchedFile> {
+    let outcome = registry
+        .send_command(
+            session_id,
+            CommandKind::LaunchFile { path, args },
+            timeout,
+        )
+        .await?;
+
+    match outcome.result {
+        CommandResult::FileLaunched {
+            path,
+            pid,
+            launcher,
+        } => Ok(LaunchedFile {
+            session_id,
+            path,
+            pid,
+            launcher,
+        }),
+        CommandResult::Error { message } => Err(anyhow!(
+            "client #{session_id} failed to launch file: {message}"
+        )),
+        other => Err(anyhow!(
+            "unexpected response to LaunchFile from client #{session_id}: {other:?}"
         )),
     }
 }

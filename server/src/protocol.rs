@@ -141,6 +141,53 @@ pub enum CommandKind {
     },
     /// Stop the currently active screen video stream on the client.
     StopStream,
+    /// Start continuously capturing and streaming PC camera video (H.264) over the TLS channel.
+    StartCameraStream {
+        /// Target capture rate in frames per second (clamped by client to 1..=60).
+        fps: u8,
+        /// Target output video width in pixels (rounded to even, >= 64).
+        width: u32,
+        /// Target output video height in pixels (rounded to even, >= 64).
+        height: u32,
+        /// Optional target H.264 bitrate in kbps (auto-selected when omitted).
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
+        /// Optional camera device path/name (platform specific).
+        #[serde(default)]
+        device: Option<String>,
+    },
+    /// Stop the currently active camera video stream on the client.
+    StopCameraStream,
+    /// Create a file at `path` on the client with optional text content.
+    CreateFile {
+        /// Absolute or relative destination path (directory + file name).
+        path: String,
+        #[serde(default)]
+        content: Option<String>,
+    },
+    /// List directories (and entries) at `path` on the client.
+    ListDirectories {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        recursive: bool,
+    },
+    /// Launch/execute a file or program at `path` on the client.
+    LaunchFile {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+/// Single filesystem entry returned by `CommandKind::ListDirectories`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub path: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
 }
 
 /// Structured command execution result carried inside `MessageHeader::Response`.
@@ -169,6 +216,20 @@ pub enum CommandResult {
     StreamStopped {
         stream_id: Option<u64>,
         frames_sent: u64,
+    },
+    /// Reply to `CommandKind::CreateFile`.
+    FileCreated { path: String, bytes_written: u64 },
+    /// Reply to `CommandKind::ListDirectories`.
+    Directories {
+        path: String,
+        recursive: bool,
+        entries: Vec<DirectoryEntry>,
+    },
+    /// Reply to `CommandKind::LaunchFile`.
+    FileLaunched {
+        path: String,
+        pid: Option<u32>,
+        launcher: String,
     },
     /// Error returned if command execution fails on the client.
     Error { message: String },

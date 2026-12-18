@@ -13,7 +13,9 @@ use client::commands::CommandExecutor;
 use client::screenshot::{MockCapturer, ScreenCapturer, SystemCapturer};
 use client::session::{self, SessionConfig};
 use client::tls;
-use client::video::{MockVideoSource, SystemVideoSource, VideoSource};
+use client::video::{
+    MockVideoSource, SystemCameraSource, SystemVideoSource, VideoSource,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,6 +63,7 @@ struct Cli {
     /// Use a synthetic test-pattern PNG generator instead of capturing the physical screen.
     #[arg(long, default_value_t = false)]
     mock_screen: bool,
+
 }
 
 #[tokio::main]
@@ -101,21 +104,30 @@ async fn main() -> Result<()> {
         .client_id
         .unwrap_or_else(|| format!("{hostname}-{}", &short_id[..8]));
 
-    let (capturer, video_source): (Arc<dyn ScreenCapturer>, Arc<dyn VideoSource>) =
-        if cli.mock_screen {
-            info!("using synthetic MockCapturer & MockVideoSource (--mock-screen)");
-            (
-                Arc::new(MockCapturer::default()),
-                Arc::new(MockVideoSource),
-            )
-        } else {
-            (
-                Arc::new(SystemCapturer),
-                Arc::new(SystemVideoSource::new()),
-            )
-        };
+    let (capturer, video_source, camera_source): (
+        Arc<dyn ScreenCapturer>,
+        Arc<dyn VideoSource>,
+        Arc<dyn VideoSource>,
+    ) = if cli.mock_screen {
+        info!("using synthetic MockCapturer & MockVideoSource (--mock-screen)");
+        (
+            Arc::new(MockCapturer::default()),
+            Arc::new(MockVideoSource),
+            Arc::new(MockVideoSource),
+        )
+    } else {
+        (
+            Arc::new(SystemCapturer),
+            Arc::new(SystemVideoSource::new()),
+            Arc::new(SystemCameraSource::new(None)),
+        )
+    };
 
-    let executor = Arc::new(CommandExecutor::with_video(capturer, video_source));
+    let executor = Arc::new(CommandExecutor::with_sources(
+        capturer,
+        video_source,
+        camera_source,
+    ));
     let config = SessionConfig {
         server_addr: cli.addr,
         server_name: cli.server_name,

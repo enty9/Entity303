@@ -13,11 +13,13 @@ use client::tls::build_tls_connector;
 use client::video::MockVideoSource;
 use server::certs::generate_bundle;
 use server::handler::{
-    request_ping, request_screenshot, request_start_stream, request_stop_stream, CommandServer,
+    request_create_file, request_launch_file, request_list_directories, request_ping,
+    request_screenshot, request_start_camera_stream, request_start_stream,
+    request_stop_camera_stream, request_stop_stream, CameraStreamParams, CommandServer,
     StartStreamParams,
 };
 use server::registry::ClientRegistry;
-use server::stream::{find_h264_sps_offset, StreamEvent};
+use server::stream::{find_h264_sps_offset, StreamEvent, StreamSource};
 use server::tls::build_tls_acceptor;
 use server::viewer::{
     compose_grid_frame, grid_layout, render_rgb24_lines, TileSnapshot,
@@ -199,6 +201,214 @@ async fn mtls_ping_and_screenshot_end_to_end() {
     .unwrap();
     assert!(shot2.path.exists());
     assert_ne!(shot1.path, shot2.path);
+
+    let _ = cli_shutdown_tx.send(true);
+    let _ = srv_shutdown_tx.send(true);
+    client_task.await.unwrap().unwrap();
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn streams_screen_and_camera_simultaneously_and_runs_file_commands() {
+    let certs_dir = tempfile::tempdir().unwrap();
+    let shots_dir = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
+
+    let bundle = generate_bundle(certs_dir.path(), &[], 7).unwrap();
+    let acceptor =
+        build_tls_acceptor(&bundle.server_cert, &bundle.server_key, Some(&bundle.ca_cert)).unwrap();
+    let connector = build_tls_connector(
+        &bundle.ca_cert,
+        Some((&bundle.client_cert, &bundle.client_key)),
+    )
+    .unwrap();
+
+    let cmd_server =
+        CommandServer::bind("127.0.0.1:0", acceptor, shots_dir.path().to_path_buf())
+            .await
+            .unwrap();
+    let addr = cmd_server.local_addr().unwrap();
+    let registry = cmd_server.registry();
+    let streams = cmd_server.streams();
+
+    let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { cmd_server.run_accept_loop(srv_shutdown_rx).await });
+
+    let executor = Arc::new(CommandExecutor::with_video(
+        Arc::new(MockCapturer::default()),
+        Arc::new(MockVideoSource),
+    ));
+    let client_cfg = SessionConfig {
+        server_addr: addr.to_string(),
+        server_name: "localhost".to_string(),
+        client_id: "dual-stream-client".to_string(),
+        hostname: "dual-pc".to_string(),
+        reconnect_delay: Duration::from_millis(100),
+        max_reconnect_delay: Duration::from_secs(1),
+    };
+    let (cli_shutdown_tx, cli_shutdown_rx) = watch::channel(false);
+    let client_task = tokio::spawn(async move {
+        run_with_reconnect(client_cfg, connector, executor, cli_shutdown_rx).await
+    });
+
+    let session_id = wait_for_client(&registry).await;
+
+    // Start screen stream.
+    let screen = request_start_stream(
+        &registry,
+        session_id,
+        StartStreamParams {
+            fps: 10,
+            width: 320,
+            height: 180,
+            bitrate_kbps: Some(400),
+            display: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    // Start camera stream simultaneously (MockVideoSource shared).
+    let mut cam_sub = streams
+        .subscribe_source(session_id, StreamSource::Camera)
+        .await;
+    let mut screen_sub = streams
+        .subscribe_source(session_id, StreamSource::Screen)
+        .await;
+    let camera = request_start_camera_stream(
+        &registry,
+        session_id,
+        CameraStreamParams {
+            fps: 10,
+            width: 256,
+            height: 144,
+            bitrate_kbps: Some(300),
+            device: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_ne!(screen.stream_id, camera.stream_id);
+    assert!(camera.backend.starts_with("camera"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut got_screen = false;
+    let mut got_camera = false;
+    while !(got_screen && got_camera) {
+        tokio::select! {
+            evt = screen_sub.rx.recv() => {
+                if let Ok(StreamEvent::Chunk(chunk)) = evt {
+                    assert_eq!(chunk.stream_id, screen.stream_id);
+                    assert_eq!((chunk.width, chunk.height), (320, 180));
+                    got_screen = true;
+                }
+            }
+            evt = cam_sub.rx.recv() => {
+                if let Ok(StreamEvent::Chunk(chunk)) = evt {
+                    assert_eq!(chunk.stream_id, camera.stream_id);
+                    assert_eq!((chunk.width, chunk.height), (256, 144));
+                    assert!(chunk.backend.starts_with("camera"));
+                    got_camera = true;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("timed out waiting for simultaneous screen + camera H.264 chunks");
+            }
+        }
+    }
+    assert_eq!(streams.list_active().await.len(), 2);
+
+    // Stopping screen keeps camera alive.
+    let _ = request_stop_stream(&registry, session_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let evt = tokio::time::timeout(Duration::from_secs(3), cam_sub.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(evt, StreamEvent::Chunk(_)));
+    let _ = request_stop_camera_stream(&registry, session_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Create a file on the client.
+    let file_path = work_dir.path().join("nested").join("hello.txt");
+    let created = request_create_file(
+        &registry,
+        session_id,
+        file_path.to_string_lossy().into_owned(),
+        Some("hello from server".to_string()),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.bytes_written, 17);
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "hello from server"
+    );
+
+    // Create nested dirs and list them recursively.
+    std::fs::create_dir_all(work_dir.path().join("alpha").join("beta")).unwrap();
+    std::fs::write(work_dir.path().join("alpha").join("file.txt"), "x").unwrap();
+    let listing = request_list_directories(
+        &registry,
+        session_id,
+        Some(work_dir.path().to_string_lossy().into_owned()),
+        true,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(listing.recursive);
+    assert!(listing
+        .entries
+        .iter()
+        .any(|e| e.name == "nested" && e.is_dir));
+    assert!(listing
+        .entries
+        .iter()
+        .any(|e| e.relative_path == "alpha/beta" && e.is_dir));
+    assert!(listing
+        .entries
+        .iter()
+        .any(|e| e.relative_path == "alpha/file.txt" && !e.is_dir));
+
+    // Launch an executable script on the client and verify it ran.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = work_dir.path().join("launched.marker");
+        let script = work_dir.path().join("run.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho launched > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let launched = request_launch_file(
+            &registry,
+            session_id,
+            script.to_string_lossy().into_owned(),
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(launched.launcher, "direct");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "launched");
+    }
 
     let _ = cli_shutdown_tx.send(true);
     let _ = srv_shutdown_tx.send(true);

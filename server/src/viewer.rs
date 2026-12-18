@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::stream::{IncomingStreamFrame, StreamEvent, StreamSubscription};
+use crate::stream::{IncomingStreamFrame, StreamEvent, StreamSource, StreamSubscription};
 
 const COMPOSITE_COALESCE: Duration = Duration::from_millis(25);
 
@@ -178,6 +178,14 @@ pub struct WatchTarget {
     pub sub: StreamSubscription,
 }
 
+/// Descriptor for a single watched client stream lane (screen or camera).
+pub struct ViewerTarget {
+    pub session_id: u64,
+    pub source: StreamSource,
+    pub label: String,
+    pub sub: StreamSubscription,
+}
+
 /// Snapshot of one tile ready to be stitched into the multi-client grid.
 #[derive(Debug, Clone)]
 pub struct TileSnapshot {
@@ -338,6 +346,7 @@ fn compute_tile_geometry(
 #[derive(Default)]
 pub struct TerminalViewer {
     watching_sessions: Vec<u64>,
+    watching_entries: Vec<(u64, StreamSource)>,
     viewport_cols: u16,
     viewport_rows: u16,
     stop_tx: Option<watch::Sender<bool>>,
@@ -348,6 +357,7 @@ impl TerminalViewer {
     pub fn new() -> Self {
         Self {
             watching_sessions: Vec::new(),
+            watching_entries: Vec::new(),
             viewport_cols: 100,
             viewport_rows: 24,
             stop_tx: None,
@@ -359,18 +369,45 @@ impl TerminalViewer {
         &self.watching_sessions
     }
 
+    pub fn watching_entries(&self) -> &[(u64, StreamSource)] {
+        &self.watching_entries
+    }
+
     pub fn is_watching(&self, session_id: u64) -> bool {
         self.watching_sessions.contains(&session_id)
+    }
+
+    pub fn is_watching_source(&self, session_id: u64, source: StreamSource) -> bool {
+        self.watching_entries.contains(&(session_id, source))
     }
 
     pub fn viewport_size(&self) -> (u16, u16) {
         (self.viewport_cols, self.viewport_rows)
     }
 
-    /// Attach the live multi-client mosaic renderer to one or more client video subscriptions.
+    /// Attach the live multi-client mosaic renderer to one or more screen video subscriptions.
     pub async fn set_sessions(
         &mut self,
         targets: Vec<WatchTarget>,
+        total_cols: u16,
+        total_rows: u16,
+    ) {
+        let targets = targets
+            .into_iter()
+            .map(|t| ViewerTarget {
+                session_id: t.session_id,
+                source: StreamSource::Screen,
+                label: t.label,
+                sub: t.sub,
+            })
+            .collect();
+        self.set_targets(targets, total_cols, total_rows).await;
+    }
+
+    /// Attach the live mosaic renderer to screen and/or camera stream subscriptions.
+    pub async fn set_targets(
+        &mut self,
+        targets: Vec<ViewerTarget>,
         total_cols: u16,
         total_rows: u16,
     ) {
@@ -385,14 +422,22 @@ impl TerminalViewer {
             compute_tile_geometry(total_cols, total_rows, grid_cols, grid_rows);
         let scroll_start_row = viewport_lines + 1;
 
-        let ordered_ids: Vec<u64> = targets.iter().map(|t| t.session_id).collect();
+        let mut ordered_ids: Vec<u64> = Vec::new();
+        let mut ordered_entries: Vec<(u64, StreamSource)> = Vec::new();
+        for t in &targets {
+            if !ordered_ids.contains(&t.session_id) {
+                ordered_ids.push(t.session_id);
+            }
+            ordered_entries.push((t.session_id, t.source));
+        }
         let banner = format_banner(&ordered_ids);
 
-        let initial_tiles: HashMap<u64, TileSnapshot> = targets
+        let initial_tiles: HashMap<usize, TileSnapshot> = targets
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(idx, t)| {
                 (
-                    t.session_id,
+                    idx,
                     TileSnapshot {
                         header: format!("#{} {} | waiting for H.264...", t.session_id, t.label),
                         is_live: false,
@@ -401,10 +446,11 @@ impl TerminalViewer {
                 )
             })
             .collect();
+        let ordered_keys: Vec<usize> = (0..targets.len()).collect();
 
         // Draw initial empty mosaic & lock bottom scroll region for interactive CLI commands.
         {
-            let snapshot_vec: Vec<TileSnapshot> = ordered_ids
+            let snapshot_vec: Vec<TileSnapshot> = ordered_keys
                 .iter()
                 .filter_map(|id| initial_tiles.get(id).cloned())
                 .collect();
@@ -430,13 +476,14 @@ impl TerminalViewer {
 
         let mut tasks = Vec::with_capacity(targets.len() + 1);
 
-        for target in targets {
+        for (tile_idx, target) in targets.into_iter().enumerate() {
             let tiles_ref = Arc::clone(&shared_tiles);
             let notify_ref = Arc::clone(&redraw_notify);
             let tile_stop = stop_rx.clone();
 
             let handle = tokio::spawn(async move {
                 run_tile_worker(
+                    tile_idx,
                     target,
                     tile_cols,
                     tile_rows,
@@ -451,7 +498,7 @@ impl TerminalViewer {
 
         // Single compositor task merges concurrent client updates into flicker-free stdout writes.
         let mut comp_stop = stop_rx;
-        let comp_ids = ordered_ids.clone();
+        let comp_ids = ordered_keys;
         let comp_tiles = Arc::clone(&shared_tiles);
         let comp_notify = Arc::clone(&redraw_notify);
         let comp_handle = tokio::spawn(async move {
@@ -500,6 +547,7 @@ impl TerminalViewer {
         tasks.push(comp_handle);
 
         self.watching_sessions = ordered_ids;
+        self.watching_entries = ordered_entries;
         self.viewport_cols = total_cols;
         self.viewport_rows = total_rows;
         self.stop_tx = Some(stop_tx);
@@ -509,6 +557,7 @@ impl TerminalViewer {
     /// Close the live terminal mosaic and restore normal full-screen terminal scrolling.
     pub async fn detach(&mut self) {
         self.watching_sessions.clear();
+        self.watching_entries.clear();
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(true);
         }
@@ -533,6 +582,7 @@ struct H264TileDecoder {
 impl H264TileDecoder {
     #[allow(clippy::too_many_arguments)]
     fn spawn(
+        tile_idx: usize,
         session_id: u64,
         label: String,
         stream_id: u64,
@@ -541,7 +591,7 @@ impl H264TileDecoder {
         backend: String,
         tile_cols: u16,
         tile_rows: u16,
-        shared_tiles: Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+        shared_tiles: Arc<Mutex<HashMap<usize, TileSnapshot>>>,
         redraw_notify: Arc<Notify>,
     ) -> Result<Self> {
         let (dst_w, dst_h) = fit_tile_pixels(src_width, src_height, tile_cols, tile_rows);
@@ -620,7 +670,7 @@ impl H264TileDecoder {
                     kbps
                 );
                 shared_tiles.lock().await.insert(
-                    session_id,
+                    tile_idx,
                     TileSnapshot {
                         header,
                         is_live: true,
@@ -659,11 +709,12 @@ impl H264TileDecoder {
 }
 
 async fn run_tile_worker(
-    target: WatchTarget,
+    tile_idx: usize,
+    target: ViewerTarget,
     tile_cols: u16,
     tile_rows: u16,
     mut stop_rx: watch::Receiver<bool>,
-    shared_tiles: Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+    shared_tiles: Arc<Mutex<HashMap<usize, TileSnapshot>>>,
     redraw_notify: Arc<Notify>,
 ) {
     let session_id = target.session_id;
@@ -674,6 +725,7 @@ async fn run_tile_worker(
     // Feed cached GOP bootstrap chunks immediately so late-joining viewers start decoding right away.
     for chunk in target.sub.bootstrap {
         handle_chunk(
+            tile_idx,
             chunk,
             session_id,
             &label,
@@ -697,6 +749,7 @@ async fn run_tile_worker(
                 match evt {
                     Ok(StreamEvent::Chunk(chunk)) => {
                         handle_chunk(
+                            tile_idx,
                             chunk,
                             session_id,
                             &label,
@@ -714,7 +767,7 @@ async fn run_tile_worker(
                         let header = format!("#{session_id} {label} | ENDED (s#{stream_id}, {frames_sent}c)");
                         let msg = format!("stream ended: {reason}");
                         shared_tiles.lock().await.insert(
-                            session_id,
+                            tile_idx,
                             TileSnapshot {
                                 header,
                                 is_live: false,
@@ -739,13 +792,14 @@ async fn run_tile_worker(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_chunk(
+    tile_idx: usize,
     chunk: Arc<IncomingStreamFrame>,
     session_id: u64,
     label: &str,
     tile_cols: u16,
     tile_rows: u16,
     decoder: &mut Option<H264TileDecoder>,
-    shared_tiles: &Arc<Mutex<HashMap<u64, TileSnapshot>>>,
+    shared_tiles: &Arc<Mutex<HashMap<usize, TileSnapshot>>>,
     redraw_notify: &Arc<Notify>,
 ) {
     if chunk.format == "h264" {
@@ -763,6 +817,7 @@ async fn handle_chunk(
                 old.stop().await;
             }
             match H264TileDecoder::spawn(
+                tile_idx,
                 session_id,
                 label.to_string(),
                 chunk.stream_id,
@@ -778,7 +833,7 @@ async fn handle_chunk(
                 Err(err) => {
                     warn!(session_id, error = %err, "failed to spawn H.264 tile decoder");
                     shared_tiles.lock().await.insert(
-                        session_id,
+                        tile_idx,
                         TileSnapshot {
                             header: format!("#{session_id} {label} | decoder error"),
                             is_live: false,
@@ -812,7 +867,7 @@ async fn handle_chunk(
                 chunk.width, chunk.height, chunk.format, chunk.sequence
             );
             shared_tiles.lock().await.insert(
-                session_id,
+                tile_idx,
                 TileSnapshot {
                     header,
                     is_live: true,

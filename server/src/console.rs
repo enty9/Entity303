@@ -6,11 +6,14 @@ use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::handler::{
-    request_ping, request_screenshot, request_start_stream, request_stop_stream, StartStreamParams,
+    request_create_file, request_launch_file, request_list_directories, request_ping,
+    request_screenshot, request_start_camera_stream, request_start_stream,
+    request_stop_camera_stream, request_stop_stream, CameraStreamParams, StartStreamParams,
 };
+use crate::protocol::DirectoryEntry;
 use crate::registry::ClientRegistry;
-use crate::stream::StreamHub;
-use crate::viewer::{TerminalViewer, WatchTarget};
+use crate::stream::{StreamHub, StreamSource};
+use crate::viewer::{TerminalViewer, ViewerTarget};
 
 const DEFAULT_STREAM_FPS: u8 = 15;
 const DEFAULT_STREAM_WIDTH: u32 = 1280;
@@ -106,6 +109,11 @@ async fn handle_console_command(
 
     match cmd {
         "help" | "?" => print_help(),
+        "clear" | "cls" => {
+            use std::io::Write as _;
+            print!("\x1b[2J\x1b[3J\x1b[H");
+            let _ = std::io::stdout().flush();
+        }
         "list" | "ls" => {
             let clients = registry.list().await;
             if clients.is_empty() {
@@ -259,7 +267,7 @@ async fn handle_console_command(
         "stream" | "stream-start" => {
             let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
                 println!(
-                    "Usage: stream <client_id> [fps=15] [WxH | width height] [--bitrate kbps] [--record] [--no-view]"
+                    "Usage: stream <client_id> [fps=15] [WxH | width height] [--record] [--no-view]"
                 );
                 return false;
             };
@@ -284,7 +292,7 @@ async fn handle_console_command(
                     fps: parsed.fps,
                     width: parsed.width,
                     height: parsed.height,
-                    bitrate_kbps: parsed.bitrate_kbps,
+                    bitrate_kbps: None,
                     display: None,
                 },
                 command_timeout,
@@ -309,12 +317,14 @@ async fn handle_console_command(
                         }
                     }
                     if !parsed.no_view {
-                        let mut ids = viewer.watching_sessions().to_vec();
-                        if !ids.contains(&session_id) {
-                            ids.push(session_id);
+                        let mut entries = viewer.watching_entries().to_vec();
+                        let target = (session_id, StreamSource::Screen);
+                        if !entries.contains(&target) {
+                            entries.push(target);
                         }
                         let (cols, rows) = viewer.viewport_size();
-                        attach_viewer_grid(registry, streams, viewer, &ids, cols, rows).await;
+                        attach_viewer_targets(registry, streams, viewer, &entries, cols, rows)
+                            .await;
                     }
                     println!(
                         "Started live {} video stream #{} on client #{} ({}x{} @ {} FPS, backend={}). Active mosaic: {:?}",
@@ -325,10 +335,94 @@ async fn handle_console_command(
                         started.height,
                         started.fps,
                         started.backend,
-                        viewer.watching_sessions()
+                        viewer.watching_entries()
                     );
                 }
                 Err(err) => eprintln!("StartStream failed: {err}"),
+            }
+        }
+        "camera" | "stream-camera" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!(
+                    "Usage: camera <client_id> [fps=15] [WxH | width height] [--record] [--no-view]"
+                );
+                return false;
+            };
+            let parsed = match parse_stream_args(
+                &parts[2..],
+                DEFAULT_STREAM_FPS,
+                DEFAULT_STREAM_WIDTH,
+                DEFAULT_STREAM_HEIGHT,
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return false;
+                }
+            };
+
+            let _ = streams
+                .subscribe_source(session_id, StreamSource::Camera)
+                .await;
+            match request_start_camera_stream(
+                registry,
+                session_id,
+                CameraStreamParams {
+                    fps: parsed.fps,
+                    width: parsed.width,
+                    height: parsed.height,
+                    bitrate_kbps: None,
+                    device: None,
+                },
+                command_timeout,
+            )
+            .await
+            {
+                Ok(started) => {
+                    if parsed.record {
+                        let host = registry
+                            .get_info(session_id)
+                            .await
+                            .map(|c| c.hostname)
+                            .unwrap_or_else(|| "client".to_string());
+                        match streams
+                            .start_recording_source(
+                                session_id,
+                                StreamSource::Camera,
+                                recordings_dir,
+                                &host,
+                            )
+                            .await
+                        {
+                            Ok(path) => {
+                                println!("Recording camera H.264 stream to {}", path.display())
+                            }
+                            Err(err) => eprintln!("Recording start warning: {err}"),
+                        }
+                    }
+                    if !parsed.no_view {
+                        let mut entries = viewer.watching_entries().to_vec();
+                        let target = (session_id, StreamSource::Camera);
+                        if !entries.contains(&target) {
+                            entries.push(target);
+                        }
+                        let (cols, rows) = viewer.viewport_size();
+                        attach_viewer_targets(registry, streams, viewer, &entries, cols, rows)
+                            .await;
+                    }
+                    println!(
+                        "Started live {} CAMERA stream #{} on client #{} ({}x{} @ {} FPS, backend={}). Active mosaic: {:?}",
+                        started.codec,
+                        started.stream_id,
+                        started.session_id,
+                        started.width,
+                        started.height,
+                        started.fps,
+                        started.backend,
+                        viewer.watching_entries()
+                    );
+                }
+                Err(err) => eprintln!("StartCameraStream failed: {err}"),
             }
         }
         "stream-all" => {
@@ -360,7 +454,7 @@ async fn handle_console_command(
                     fps: parsed.fps,
                     width: parsed.width,
                     height: parsed.height,
-                    bitrate_kbps: parsed.bitrate_kbps,
+                    bitrate_kbps: None,
                     display: None,
                 };
                 handles.push(tokio::spawn(async move {
@@ -399,8 +493,12 @@ async fn handle_console_command(
 
             if !parsed.no_view && !started_ids.is_empty() {
                 started_ids.sort_unstable();
+                let entries: Vec<(u64, StreamSource)> = started_ids
+                    .iter()
+                    .map(|&sid| (sid, StreamSource::Screen))
+                    .collect();
                 let (cols, rows) = viewer.viewport_size();
-                attach_viewer_grid(registry, streams, viewer, &started_ids, cols, rows).await;
+                attach_viewer_targets(registry, streams, viewer, &entries, cols, rows).await;
             }
         }
         "stream-stop" => {
@@ -408,18 +506,19 @@ async fn handle_console_command(
                 println!("Usage: stream-stop <client_id>");
                 return false;
             };
-            if viewer.is_watching(session_id) {
-                let remaining: Vec<u64> = viewer
-                    .watching_sessions()
+            if viewer.is_watching_source(session_id, StreamSource::Screen) {
+                let remaining: Vec<(u64, StreamSource)> = viewer
+                    .watching_entries()
                     .iter()
                     .copied()
-                    .filter(|&id| id != session_id)
+                    .filter(|&(id, src)| !(id == session_id && src == StreamSource::Screen))
                     .collect();
                 if remaining.is_empty() {
                     viewer.detach().await;
                 } else {
                     let (cols, rows) = viewer.viewport_size();
-                    attach_viewer_grid(registry, streams, viewer, &remaining, cols, rows).await;
+                    attach_viewer_targets(registry, streams, viewer, &remaining, cols, rows)
+                        .await;
                 }
             }
             match request_stop_stream(registry, session_id, command_timeout).await {
@@ -430,6 +529,36 @@ async fn handle_console_command(
                     );
                 }
                 Err(err) => eprintln!("StopStream failed: {err}"),
+            }
+        }
+        "camera-stop" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: camera-stop <client_id>");
+                return false;
+            };
+            if viewer.is_watching_source(session_id, StreamSource::Camera) {
+                let remaining: Vec<(u64, StreamSource)> = viewer
+                    .watching_entries()
+                    .iter()
+                    .copied()
+                    .filter(|&(id, src)| !(id == session_id && src == StreamSource::Camera))
+                    .collect();
+                if remaining.is_empty() {
+                    viewer.detach().await;
+                } else {
+                    let (cols, rows) = viewer.viewport_size();
+                    attach_viewer_targets(registry, streams, viewer, &remaining, cols, rows)
+                        .await;
+                }
+            }
+            match request_stop_camera_stream(registry, session_id, command_timeout).await {
+                Ok(stopped) => {
+                    println!(
+                        "Stopped CAMERA stream {:?} on client #{} (chunks sent: {})",
+                        stopped.stream_id, stopped.session_id, stopped.frames_sent
+                    );
+                }
+                Err(err) => eprintln!("StopCameraStream failed: {err}"),
             }
         }
         "stream-stop-all" => {
@@ -446,6 +575,40 @@ async fn handle_console_command(
                     (
                         c.session_id,
                         request_stop_stream(&reg, c.session_id, command_timeout).await,
+                        request_stop_camera_stream(&reg, c.session_id, command_timeout).await,
+                    )
+                }));
+            }
+            for handle in handles {
+                match handle.await {
+                    Ok((sid, Ok(stopped), _)) => {
+                        println!(
+                            "  [OK] client #{sid}: stopped stream {:?} (chunks={})",
+                            stopped.stream_id, stopped.frames_sent
+                        );
+                    }
+                    Ok((sid, Err(err), _)) => {
+                        if !err.to_string().contains("not connected") {
+                            eprintln!("  [ERR] client #{sid}: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("  [ERR] stop task failed: {err}"),
+                }
+            }
+        }
+        "camera-stop-all" => {
+            let clients = registry.list().await;
+            if clients.is_empty() {
+                println!("No clients currently connected.");
+                return false;
+            }
+            let mut handles = Vec::with_capacity(clients.len());
+            for c in clients {
+                let reg = Arc::clone(registry);
+                handles.push(tokio::spawn(async move {
+                    (
+                        c.session_id,
+                        request_stop_camera_stream(&reg, c.session_id, command_timeout).await,
                     )
                 }));
             }
@@ -453,7 +616,7 @@ async fn handle_console_command(
                 match handle.await {
                     Ok((sid, Ok(stopped))) => {
                         println!(
-                            "  [OK] client #{sid}: stopped stream {:?} (chunks={})",
+                            "  [OK] client #{sid}: stopped camera stream {:?} (chunks={})",
                             stopped.stream_id, stopped.frames_sent
                         );
                     }
@@ -535,7 +698,11 @@ async fn handle_console_command(
             if valid_ids.is_empty() {
                 return false;
             }
-            attach_viewer_grid(registry, streams, viewer, &valid_ids, cols, rows).await;
+            let entries: Vec<(u64, StreamSource)> = valid_ids
+                .iter()
+                .map(|&sid| (sid, StreamSource::Screen))
+                .collect();
+            attach_viewer_targets(registry, streams, viewer, &entries, cols, rows).await;
             println!(
                 "Attached multi-client H.264 viewer to {:?} ({cols}x{rows}).",
                 valid_ids
@@ -545,24 +712,27 @@ async fn handle_console_command(
             let (cols, rows) =
                 parse_size_flag(&parts).unwrap_or((DEFAULT_VIEW_COLS, DEFAULT_VIEW_ROWS));
             let active_streams = streams.list_active().await;
-            let ids: Vec<u64> = if !active_streams.is_empty() {
-                active_streams.into_iter().map(|s| s.session_id).collect()
+            let entries: Vec<(u64, StreamSource)> = if !active_streams.is_empty() {
+                active_streams
+                    .into_iter()
+                    .map(|s| (s.session_id, s.source))
+                    .collect()
             } else {
                 registry
                     .list()
                     .await
                     .into_iter()
-                    .map(|c| c.session_id)
+                    .map(|c| (c.session_id, StreamSource::Screen))
                     .collect()
             };
-            if ids.is_empty() {
+            if entries.is_empty() {
                 println!("No clients currently connected.");
                 return false;
             }
-            attach_viewer_grid(registry, streams, viewer, &ids, cols, rows).await;
+            attach_viewer_targets(registry, streams, viewer, &entries, cols, rows).await;
             println!(
                 "Attached multi-client H.264 viewer to {:?} ({cols}x{rows}).",
-                ids
+                entries
             );
         }
         "view-add" => {
@@ -574,31 +744,32 @@ async fn handle_console_command(
                 eprintln!("Client #{session_id} is not connected.");
                 return false;
             }
-            let mut ids = viewer.watching_sessions().to_vec();
-            if !ids.contains(&session_id) {
-                ids.push(session_id);
+            let mut entries = viewer.watching_entries().to_vec();
+            let target = (session_id, StreamSource::Screen);
+            if !entries.contains(&target) {
+                entries.push(target);
             }
             let (cols, rows) = viewer.viewport_size();
-            attach_viewer_grid(registry, streams, viewer, &ids, cols, rows).await;
-            println!("Updated live mosaic: {:?}", ids);
+            attach_viewer_targets(registry, streams, viewer, &entries, cols, rows).await;
+            println!("Updated live mosaic: {:?}", entries);
         }
         "view-remove" => {
             let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
                 println!("Usage: view-remove <client_id>");
                 return false;
             };
-            let remaining: Vec<u64> = viewer
-                .watching_sessions()
+            let remaining: Vec<(u64, StreamSource)> = viewer
+                .watching_entries()
                 .iter()
                 .copied()
-                .filter(|&id| id != session_id)
+                .filter(|&(id, _)| id != session_id)
                 .collect();
             if remaining.is_empty() {
                 viewer.detach().await;
                 println!("Closed live terminal viewer.");
             } else {
                 let (cols, rows) = viewer.viewport_size();
-                attach_viewer_grid(registry, streams, viewer, &remaining, cols, rows).await;
+                attach_viewer_targets(registry, streams, viewer, &remaining, cols, rows).await;
                 println!("Updated live mosaic: {:?}", remaining);
             }
         }
@@ -616,8 +787,9 @@ async fn handle_console_command(
                 println!("No active incoming video streams.");
             } else {
                 println!(
-                    "{:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} RECORDING",
-                    "CLIENT", "STREAM_ID", "CHUNKS", "BITRATE", "RESOLUTION", "CODEC", "BACKEND"
+                    "{:<8} {:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} RECORDING",
+                    "CLIENT", "SOURCE", "STREAM_ID", "CHUNKS", "BITRATE", "RESOLUTION", "CODEC",
+                    "BACKEND"
                 );
                 for s in active {
                     let rec_col = s
@@ -626,8 +798,9 @@ async fn handle_console_command(
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} {}",
+                        "{:<8} {:<8} {:<10} {:<10} {:<12} {:<12} {:<8} {:<20} {}",
                         s.session_id,
+                        format!("{:?}", s.source).to_lowercase(),
                         s.stream_id,
                         s.chunks_received,
                         format!("{:.0} kbps", s.measured_kbps),
@@ -637,6 +810,105 @@ async fn handle_console_command(
                         rec_col
                     );
                 }
+            }
+        }
+        "createfile" | "create" | "mkdirfile" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: createfile <client_id> <path> [content...]");
+                return false;
+            };
+            let Some(path) = parts.get(2).copied() else {
+                println!("Usage: createfile <client_id> <path> [content...]");
+                return false;
+            };
+            let content = if parts.len() > 3 {
+                Some(parts[3..].join(" "))
+            } else {
+                None
+            };
+            match request_create_file(
+                registry,
+                session_id,
+                path.to_string(),
+                content,
+                command_timeout,
+            )
+            .await
+            {
+                Ok(created) => {
+                    println!(
+                        "Created file on client #{}: {} ({} bytes)",
+                        created.session_id, created.path, created.bytes_written
+                    );
+                }
+                Err(err) => eprintln!("CreateFile failed: {err}"),
+            }
+        }
+        "dirs" | "listdirs" | "directories" | "dir" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: dirs <client_id> [path] [--recursive]");
+                return false;
+            };
+            let mut recursive = false;
+            let mut positional: Vec<&str> = Vec::new();
+            for arg in &parts[2..] {
+                match *arg {
+                    "--recursive" | "-r" => recursive = true,
+                    other if other.starts_with("--") => {
+                        eprintln!("Unknown option: '{other}'");
+                        return false;
+                    }
+                    other => positional.push(other),
+                }
+            }
+            let path = positional.first().map(|s| s.to_string());
+            match request_list_directories(
+                registry,
+                session_id,
+                path,
+                recursive,
+                command_timeout,
+            )
+            .await
+            {
+                Ok(listing) => {
+                    print_directory_listing(&listing.path, listing.recursive, &listing.entries);
+                }
+                Err(err) => eprintln!("ListDirectories failed: {err}"),
+            }
+        }
+        "run" | "exec" | "launch" | "launchfile" => {
+            let Some(session_id) = parse_session_id(parts.get(1).copied()) else {
+                println!("Usage: run <client_id> <path> [args...]");
+                return false;
+            };
+            let Some(path) = parts.get(2).copied() else {
+                println!("Usage: run <client_id> <path> [args...]");
+                return false;
+            };
+            let args: Vec<String> = parts[3..].iter().map(|s| (*s).to_string()).collect();
+            match request_launch_file(
+                registry,
+                session_id,
+                path.to_string(),
+                args,
+                command_timeout,
+            )
+            .await
+            {
+                Ok(launched) => {
+                    println!(
+                        "Launched on client #{}: {} (launcher={}, pid={})",
+                        launched.session_id,
+                        launched.path,
+                        launched.launcher,
+                        launched
+                            .pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                }
+                Err(err) => eprintln!("LaunchFile failed: {err}"),
             }
         }
         "quit" | "exit" => {
@@ -655,13 +927,12 @@ struct ParsedStreamArgs {
     fps: u8,
     width: u32,
     height: u32,
-    bitrate_kbps: Option<u32>,
     no_view: bool,
     record: bool,
 }
 
 /// Parse flexible stream arguments supporting BOTH `WxH` (`1280x720`) AND `width height` (`1280 720`),
-/// plus `--bitrate <kbps>`, `--record`, and `--no-view`.
+/// plus `--record` and `--no-view`. Bitrate and camera device are auto-selected by the client.
 fn parse_stream_args(
     args: &[&str],
     default_fps: u8,
@@ -670,7 +941,6 @@ fn parse_stream_args(
 ) -> Result<ParsedStreamArgs, String> {
     let mut no_view = false;
     let mut record = false;
-    let mut bitrate_kbps = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -678,16 +948,6 @@ fn parse_stream_args(
         match args[i] {
             "--no-view" => no_view = true,
             "--record" => record = true,
-            "--bitrate" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Missing value after --bitrate".to_string())?;
-                bitrate_kbps = Some(
-                    val.parse::<u32>()
-                        .map_err(|_| format!("Invalid --bitrate value: '{val}'"))?,
-                );
-                i += 1;
-            }
             other if other.starts_with("--") => {
                 return Err(format!("Unknown option: '{other}'"));
             }
@@ -750,7 +1010,6 @@ fn parse_stream_args(
         fps,
         width,
         height,
-        bitrate_kbps,
         no_view,
         record,
     })
@@ -761,29 +1020,145 @@ fn parse_resolution_pair(raw: &str) -> Option<(u32, u32)> {
     Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
 }
 
-async fn attach_viewer_grid(
+async fn attach_viewer_targets(
     registry: &ClientRegistry,
     streams: &StreamHub,
     viewer: &mut TerminalViewer,
-    session_ids: &[u64],
+    entries: &[(u64, StreamSource)],
     cols: u16,
     rows: u16,
 ) {
-    let mut targets = Vec::with_capacity(session_ids.len());
-    for &sid in session_ids {
-        let label = registry
+    let mut targets = Vec::with_capacity(entries.len());
+    for &(sid, source) in entries {
+        let host = registry
             .get_info(sid)
             .await
             .map(|info| info.hostname)
             .unwrap_or_else(|| "client".to_string());
-        let sub = streams.subscribe(sid).await;
-        targets.push(WatchTarget {
+        let label = match source {
+            StreamSource::Screen => format!("{host} [screen]"),
+            StreamSource::Camera => format!("{host} [camera]"),
+        };
+        let sub = streams.subscribe_source(sid, source).await;
+        targets.push(ViewerTarget {
             session_id: sid,
+            source,
             label,
             sub,
         });
     }
-    viewer.set_sessions(targets, cols, rows).await;
+    viewer.set_targets(targets, cols, rows).await;
+}
+
+fn format_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KIB {
+        format!("{bytes} B")
+    } else if b < KIB * KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < KIB * KIB * KIB {
+        format!("{:.1} MiB", b / (KIB * KIB))
+    } else {
+        format!("{:.1} GiB", b / (KIB * KIB * KIB))
+    }
+}
+
+fn print_directory_listing(root: &str, recursive: bool, entries: &[DirectoryEntry]) {
+    let dir_count = entries.iter().filter(|e| e.is_dir).count();
+    let file_count = entries.len() - dir_count;
+    let scope = if recursive { "recursive" } else { "top-level" };
+    println!(
+        "\x1b[1;36m{root}\x1b[0m \x1b[90m({scope}: \x1b[1;34m{dir_count} dirs\x1b[0m\x1b[90m, \x1b[32m{file_count} files\x1b[0m\x1b[90m)\x1b[0m"
+    );
+    if entries.is_empty() {
+        println!("  \x1b[90m└── (empty)\x1b[0m");
+        return;
+    }
+
+    if !recursive {
+        for (idx, entry) in entries.iter().enumerate() {
+            let last = idx + 1 == entries.len();
+            let connector = if last { "└──" } else { "├──" };
+            if entry.is_dir {
+                println!(
+                    "  \x1b[90m{connector}\x1b[0m \x1b[1;34m[D] {}/\x1b[0m",
+                    entry.name
+                );
+            } else {
+                let size = entry.size_bytes.map(format_size).unwrap_or_default();
+                println!(
+                    "  \x1b[90m{connector}\x1b[0m \x1b[0;32m[F] {}\x1b[0m \x1b[90m({size})\x1b[0m",
+                    entry.name
+                );
+            }
+        }
+        return;
+    }
+
+    // Build a nested tree from flat relative paths.
+    #[derive(Default)]
+    struct Node {
+        children: Vec<(String, Node)>,
+        is_dir: bool,
+        size: Option<u64>,
+    }
+    let mut root_node = Node::default();
+    for entry in entries {
+        let parts: Vec<&str> = entry
+            .relative_path
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let mut node = &mut root_node;
+        for (i, part) in parts.iter().enumerate() {
+            let is_last = i + 1 == parts.len();
+            let pos = node.children.iter().position(|(name, _)| name == part);
+            let idx = match pos {
+                Some(idx) => idx,
+                None => {
+                    node.children.push((
+                        (*part).to_string(),
+                        Node {
+                            children: Vec::new(),
+                            is_dir: if is_last { entry.is_dir } else { true },
+                            size: if is_last { entry.size_bytes } else { None },
+                        },
+                    ));
+                    node.children.len() - 1
+                }
+            };
+            if is_last {
+                node.children[idx].1.is_dir = entry.is_dir;
+                node.children[idx].1.size = entry.size_bytes;
+            }
+            node = &mut node.children[idx].1;
+        }
+    }
+
+    fn render(node: &Node, prefix: &str) {
+        let len = node.children.len();
+        for (i, (name, child)) in node.children.iter().enumerate() {
+            let last = i + 1 == len;
+            let connector = if last { "└──" } else { "├──" };
+            if child.is_dir {
+                println!(
+                    "{prefix}\x1b[90m{connector}\x1b[0m \x1b[1;34m[D] {name}/\x1b[0m"
+                );
+            } else {
+                let size = child.size.map(format_size).unwrap_or_default();
+                println!(
+                    "{prefix}\x1b[90m{connector}\x1b[0m \x1b[0;32m[F] {name}\x1b[0m \x1b[90m({size})\x1b[0m"
+                );
+            }
+            let next_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
+            render(child, &next_prefix);
+        }
+    }
+    render(&root_node, "  ");
 }
 
 fn parse_size_flag(parts: &[&str]) -> Option<(u16, u16)> {
@@ -814,16 +1189,23 @@ fn print_help() {
     println!("  list                                                - list all connected clients");
     println!("  ping <id> | ping-all                                - measure RTT for one or all clients");
     println!("  screenshot <id> [display] | screenshot-all          - capture single PNG screenshot(s)");
-    println!("  stream <id> [fps] [WxH | W H] [--bitrate K] [--record] [--no-view]");
+    println!("  stream <id> [fps] [WxH | W H] [--record] [--no-view]");
     println!("                                                      - start live H.264 video stream & add to terminal grid");
-    println!("  stream-all [fps] [WxH | W H] [--bitrate K] [--record] [--no-view]");
+    println!("  stream-all [fps] [WxH | W H] [--record] [--no-view]");
     println!("                                                      - start live H.264 streams on ALL clients");
-    println!("  stream-stop <id> | stream-stop-all                  - stop video stream on one or all clients");
+    println!("  stream-stop <id> | stream-stop-all                  - stop screen video stream on one or all clients");
+    println!("  camera <id> [fps] [WxH | W H] [--record] [--no-view]");
+    println!("                                                      - start live PC camera H.264 stream & view alongside screen");
+    println!("  camera-stop <id> | camera-stop-all                  - stop camera video stream on one or all clients");
     println!("  record <id> | record-stop <id>                      - save live H.264 stream to recordings/*.h264");
     println!("  view <id1> [id2 ...] [--size COLSxROWS]             - view multiple clients simultaneously in mosaic grid");
     println!("  view-all [--size COLSxROWS]                         - view all streaming/connected clients in mosaic grid");
     println!("  view-add <id> | view-remove <id> | view-stop        - manage tiles or hide terminal grid");
     println!("  streams                                             - list active incoming H.264 video streams");
+    println!("  createfile <id> <path> [content...]                 - create a file at path on client");
+    println!("  dirs <id> [path] [--recursive]                      - list client directories as a pretty tree");
+    println!("  run <id> <path> [args...]                           - launch/execute a file or program on client");
+    println!("  clear / cls                                         - clear the terminal screen");
     println!("  help                                                - show this help");
     println!("  quit / exit                                         - stop server");
 }
@@ -837,8 +1219,8 @@ mod tests {
         let a = parse_stream_args(&["15", "1280x720"], 10, 640, 360).unwrap();
         assert_eq!((a.fps, a.width, a.height), (15, 1280, 720));
 
-        let b = parse_stream_args(&["20", "800", "600", "--bitrate", "1800", "--record"], 10, 640, 360).unwrap();
-        assert_eq!((b.fps, b.width, b.height, b.bitrate_kbps, b.record), (20, 800, 600, Some(1800), true));
+        let b = parse_stream_args(&["20", "800", "600", "--record"], 10, 640, 360).unwrap();
+        assert_eq!((b.fps, b.width, b.height, b.record), (20, 800, 600, true));
 
         let c = parse_stream_args(&["1920x1080", "--no-view"], 15, 1280, 720).unwrap();
         assert_eq!((c.fps, c.width, c.height, c.no_view), (15, 1920, 1080, true));

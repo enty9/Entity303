@@ -27,6 +27,24 @@ pub struct IncomingStreamFrame {
     pub received_at: Instant,
 }
 
+/// Logical video source lane within a client session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StreamSource {
+    Screen,
+    Camera,
+}
+
+impl StreamSource {
+    /// Derive the lane from the client-provided backend tag (camera backends are prefixed `camera`).
+    pub fn from_backend(backend: &str) -> Self {
+        if backend.starts_with("camera") {
+            Self::Camera
+        } else {
+            Self::Screen
+        }
+    }
+}
+
 /// Live video event delivered to subscribed terminal viewers or programmatic consumers.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -48,6 +66,7 @@ pub struct StreamSubscription {
 #[derive(Debug, Clone)]
 pub struct StreamSummary {
     pub session_id: u64,
+    pub source: StreamSource,
     pub stream_id: u64,
     pub chunks_received: u64,
     pub bytes_received: u64,
@@ -108,12 +127,13 @@ impl ClientStreamEntry {
         }
     }
 
-    fn summary(&self, session_id: u64) -> Option<StreamSummary> {
+    fn summary(&self, session_id: u64, source: StreamSource) -> Option<StreamSummary> {
         let stream_id = self.active_stream_id?;
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.001);
         let measured_kbps = (self.bytes_received as f64 * 8.0) / (elapsed * 1000.0);
         Some(StreamSummary {
             session_id,
+            source,
             stream_id,
             chunks_received: self.chunks_received,
             bytes_received: self.bytes_received,
@@ -140,21 +160,54 @@ impl ClientStreamEntry {
 /// bootstrap caching for instant late-join decoding) and optional `.h264` disk recorders.
 #[derive(Default)]
 pub struct StreamHub {
-    entries: RwLock<HashMap<u64, ClientStreamEntry>>,
+    entries: RwLock<HashMap<(u64, StreamSource), ClientStreamEntry>>,
+    session_txs: RwLock<HashMap<u64, broadcast::Sender<StreamEvent>>>,
 }
 
 impl StreamHub {
     pub fn new() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            session_txs: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Subscribe to the live video stream for `session_id`, receiving the cached latest GOP
+    /// Subscribe to the live screen video stream for `session_id`, receiving the cached latest GOP
     /// bootstrap chunks immediately followed by live chunks.
+    ///
+    /// For a session with only a camera stream active, camera chunks are delivered as well.
     pub async fn subscribe(&self, session_id: u64) -> StreamSubscription {
+        let bootstrap = {
+            let map = self.entries.read().await;
+            let primary = map.get(&(session_id, StreamSource::Screen)).and_then(|e| {
+                (e.active_stream_id.is_some()).then(|| e.latest_gop.clone())
+            });
+            primary
+                .or_else(|| {
+                    map.get(&(session_id, StreamSource::Camera)).and_then(|e| {
+                        (e.active_stream_id.is_some()).then(|| e.latest_gop.clone())
+                    })
+                })
+                .unwrap_or_default()
+        };
+        let mut txs = self.session_txs.write().await;
+        let tx = txs
+            .entry(session_id)
+            .or_insert_with(|| broadcast::channel(BROADCAST_CAPACITY).0);
+        let rx = tx.subscribe();
+        StreamSubscription { bootstrap, rx }
+    }
+
+    /// Subscribe to a specific video source lane (screen or camera) for `session_id`.
+    pub async fn subscribe_source(
+        &self,
+        session_id: u64,
+        source: StreamSource,
+    ) -> StreamSubscription {
         let mut map = self.entries.write().await;
-        let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
+        let entry = map
+            .entry((session_id, source))
+            .or_insert_with(ClientStreamEntry::new);
         let bootstrap = if entry.active_stream_id.is_some() {
             entry.latest_gop.clone()
         } else {
@@ -167,9 +220,11 @@ impl StreamHub {
     /// Publish a freshly received `StreamFrame` from `frame.session_id`.
     /// Late in-flight chunks belonging to an already-ended stream are safely ignored.
     pub async fn publish_frame(&self, frame: IncomingStreamFrame) {
+        let source = StreamSource::from_backend(&frame.backend);
+        let session_id = frame.session_id;
         let mut map = self.entries.write().await;
         let entry = map
-            .entry(frame.session_id)
+            .entry((session_id, source))
             .or_insert_with(ClientStreamEntry::new);
 
         if frame.stream_id <= entry.last_ended_stream_id {
@@ -228,13 +283,30 @@ impl StreamHub {
             entry.latest_gop.push(Arc::clone(&arc_frame));
         }
 
-        let _ = entry.tx.send(StreamEvent::Chunk(arc_frame));
+        let _ = entry.tx.send(StreamEvent::Chunk(Arc::clone(&arc_frame)));
+        drop(map);
+        let txs = self.session_txs.read().await;
+        if let Some(tx) = txs.get(&session_id) {
+            let _ = tx.send(StreamEvent::Chunk(arc_frame));
+        }
     }
 
-    /// Start recording the incoming H.264 video stream of `session_id` to `recordings_dir`.
+    /// Start recording the incoming screen H.264 video stream of `session_id` to `recordings_dir`.
     pub async fn start_recording(
         &self,
         session_id: u64,
+        recordings_dir: &Path,
+        hostname: &str,
+    ) -> Result<PathBuf> {
+        self.start_recording_source(session_id, StreamSource::Screen, recordings_dir, hostname)
+            .await
+    }
+
+    /// Start recording the incoming H.264 video stream of a specific `source` lane.
+    pub async fn start_recording_source(
+        &self,
+        session_id: u64,
+        source: StreamSource,
         recordings_dir: &Path,
         hostname: &str,
     ) -> Result<PathBuf> {
@@ -256,19 +328,25 @@ impl StreamHub {
             safe_host
         };
 
+        let prefix = match source {
+            StreamSource::Screen => "video",
+            StreamSource::Camera => "camera",
+        };
         let timestamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
         let path = recordings_dir.join(format!(
-            "video-client-{session_id}-{safe_host}-{timestamp}.h264"
+            "{prefix}-client-{session_id}-{safe_host}-{timestamp}.h264"
         ));
 
         let mut file = File::create(&path)
             .with_context(|| format!("failed to create recording file {}", path.display()))?;
 
         let mut map = self.entries.write().await;
-        let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
+        let entry = map
+            .entry((session_id, source))
+            .or_insert_with(ClientStreamEntry::new);
         if entry.recorder.is_some() {
             return Err(anyhow!(
-                "recording is already active for client #{session_id}"
+                "recording is already active for client #{session_id} ({source:?})"
             ));
         }
 
@@ -289,10 +367,20 @@ impl StreamHub {
         Ok(path)
     }
 
-    /// Stop an active video recording for `session_id` and flush the `.h264` file.
+    /// Stop an active screen video recording for `session_id` and flush the `.h264` file.
     pub async fn stop_recording(&self, session_id: u64) -> Option<RecordingInfo> {
+        self.stop_recording_source(session_id, StreamSource::Screen)
+            .await
+    }
+
+    /// Stop an active video recording on a specific `source` lane.
+    pub async fn stop_recording_source(
+        &self,
+        session_id: u64,
+        source: StreamSource,
+    ) -> Option<RecordingInfo> {
         let mut map = self.entries.write().await;
-        map.get_mut(&session_id)?.close_recorder()
+        map.get_mut(&(session_id, source))?.close_recorder()
     }
 
     /// Notify subscribers that a client's active stream ended cleanly or due to an error.
@@ -304,7 +392,23 @@ impl StreamHub {
         reason: String,
     ) {
         let mut map = self.entries.write().await;
-        let entry = map.entry(session_id).or_insert_with(ClientStreamEntry::new);
+        let key = map
+            .iter()
+            .find(|((sid, _), entry)| {
+                *sid == session_id && entry.active_stream_id == Some(stream_id)
+            })
+            .map(|(key, _)| *key)
+            .or_else(|| {
+                if map.contains_key(&(session_id, StreamSource::Screen)) {
+                    Some((session_id, StreamSource::Screen))
+                } else if map.contains_key(&(session_id, StreamSource::Camera)) {
+                    Some((session_id, StreamSource::Camera))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((session_id, StreamSource::Screen));
+        let entry = map.entry(key).or_insert_with(ClientStreamEntry::new);
         entry.last_ended_stream_id = entry.last_ended_stream_id.max(stream_id);
         if entry.active_stream_id == Some(stream_id) {
             entry.active_stream_id = None;
@@ -315,21 +419,47 @@ impl StreamHub {
         let _ = entry.tx.send(StreamEvent::Ended {
             stream_id,
             frames_sent,
-            reason,
+            reason: reason.clone(),
         });
+        drop(map);
+        let txs = self.session_txs.read().await;
+        if let Some(tx) = txs.get(&session_id) {
+            let _ = tx.send(StreamEvent::Ended {
+                stream_id,
+                frames_sent,
+                reason,
+            });
+        }
     }
 
     /// Clean up stream state and flush any active recording when a client disconnects.
     pub async fn client_disconnected(&self, session_id: u64) {
         let mut map = self.entries.write().await;
-        if let Some(mut entry) = map.remove(&session_id) {
-            let stream_id = entry.active_stream_id.unwrap_or(0);
-            let _ = entry.close_recorder();
-            let _ = entry.tx.send(StreamEvent::Ended {
-                stream_id,
-                frames_sent: entry.chunks_received,
-                reason: "client disconnected".to_string(),
-            });
+        let keys: Vec<(u64, StreamSource)> = map
+            .keys()
+            .filter(|(sid, _)| *sid == session_id)
+            .copied()
+            .collect();
+        let mut ended_events = Vec::new();
+        for key in keys {
+            if let Some(mut entry) = map.remove(&key) {
+                let stream_id = entry.active_stream_id.unwrap_or(0);
+                let _ = entry.close_recorder();
+                let event = StreamEvent::Ended {
+                    stream_id,
+                    frames_sent: entry.chunks_received,
+                    reason: "client disconnected".to_string(),
+                };
+                let _ = entry.tx.send(event.clone());
+                ended_events.push(event);
+            }
+        }
+        drop(map);
+        let mut txs = self.session_txs.write().await;
+        if let Some(tx) = txs.remove(&session_id) {
+            for event in ended_events {
+                let _ = tx.send(event);
+            }
         }
     }
 
@@ -338,9 +468,9 @@ impl StreamHub {
         let map = self.entries.read().await;
         let mut list: Vec<StreamSummary> = map
             .iter()
-            .filter_map(|(&session_id, entry)| entry.summary(session_id))
+            .filter_map(|(&(session_id, source), entry)| entry.summary(session_id, source))
             .collect();
-        list.sort_by_key(|s| s.session_id);
+        list.sort_by_key(|s| (s.session_id, s.source));
         list
     }
 }
